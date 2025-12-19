@@ -82,6 +82,26 @@ class Settings(BaseSettings):
     enable_cursor_animation: bool = Field(True, description="Enable cursor animation")
     zoom_factor: float = Field(1.5, description="Default zoom magnification factor")
 
+    # Overlay Configuration
+    enable_overlays: bool = Field(True, description="Enable visual overlays")
+    enable_intro_card: bool = Field(True, description="Enable intro title card")
+    enable_outro_card: bool = Field(True, description="Enable outro card")
+    enable_step_labels: bool = Field(True, description="Enable step number labels")
+    enable_progress_bar: bool = Field(False, description="Enable progress bar at bottom")
+    enable_captions: bool = Field(False, description="Enable captions from narration")
+
+    # Overlay Style Defaults
+    overlay_background_color: str = Field(
+        "rgba(0, 0, 0, 0.85)",
+        description="Default overlay background color"
+    )
+    overlay_text_color: str = Field("#FFFFFF", description="Default text color")
+    overlay_accent_color: str = Field("#3B82F6", description="Default accent color (blue-500)")
+    overlay_font_family: str = Field(
+        "Inter, system-ui, sans-serif",
+        description="Default font family"
+    )
+
     # Workflow Configuration
     max_shots_per_video: int = Field(50, description="Maximum shots in a single video")
     workflow_timeout_seconds: int = Field(600, description="Workflow timeout in seconds (10 min)")

@@ -24,6 +24,15 @@ from video_generator.models.agent_results import (
     ActionParsed,
     PageAnalysisResult,
 )
+from video_generator.models.overlay import (
+    Overlay,
+    OverlayType,
+    OverlayPosition,
+    OverlayStyle,
+    ShotOverlays,
+    VideoOverlays,
+    VideoOverlayConfig,
+)
 
 __all__ = [
     # Video Job
@@ -46,4 +55,12 @@ __all__ = [
     "NarrationScriptResult",
     "ActionParsed",
     "PageAnalysisResult",
+    # Overlay
+    "Overlay",
+    "OverlayType",
+    "OverlayPosition",
+    "OverlayStyle",
+    "ShotOverlays",
+    "VideoOverlays",
+    "VideoOverlayConfig",
 ]

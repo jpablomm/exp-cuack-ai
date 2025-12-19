@@ -16,6 +16,10 @@ from video_generator.services.accessibility_service import (
     PageSemantics,
     InteractiveElement,
 )
+from video_generator.services.overlay_service import (
+    OverlayService,
+    get_overlay_service,
+)
 
 __all__ = [
     "GCSStorageService",
@@ -30,4 +34,6 @@ __all__ = [
     "accessibility_service",
     "PageSemantics",
     "InteractiveElement",
+    "OverlayService",
+    "get_overlay_service",
 ]

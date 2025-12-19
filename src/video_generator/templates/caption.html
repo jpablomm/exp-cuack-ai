@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@500&display=swap');
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            width: {{ width }}px;
+            height: {{ height }}px;
+            background: transparent;
+            font-family: {{ style.font_family | default('Inter, system-ui, sans-serif') }};
+            position: relative;
+        }
+
+        .caption {
+            position: absolute;
+            bottom: 60px;
+            left: 50%;
+            transform: translateX(-50%);
+
+            max-width: 80%;
+            padding: 16px 32px;
+
+            background: {{ style.background_color | default('rgba(0, 0, 0, 0.85)') }};
+            border-radius: 8px;
+
+            font-size: 22px;
+            font-weight: 500;
+            color: {{ style.text_color | default('#FFFFFF') }};
+            text-align: center;
+            line-height: 1.4;
+
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+        }
+    </style>
+</head>
+<body>
+    <div class="caption">{{ text }}</div>
+</body>
+</html>

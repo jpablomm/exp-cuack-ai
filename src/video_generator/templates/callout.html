@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@500;600&display=swap');
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            width: {{ width }}px;
+            height: {{ height }}px;
+            background: transparent;
+            font-family: {{ style.font_family | default('Inter, system-ui, sans-serif') }};
+            position: relative;
+        }
+
+        .callout-container {
+            position: absolute;
+            /* Position callout box above the target */
+            {% set box_x = target_x - 100 %}
+            {% set box_y = target_y - 120 %}
+            left: {{ [40, box_x] | max }}px;
+            top: {{ [40, box_y] | max }}px;
+        }
+
+        .callout-box {
+            background: {{ style.background_color | default('rgba(0, 0, 0, 0.9)') }};
+            padding: 16px 24px;
+            border-radius: 12px;
+            border: 2px solid {{ style.accent_color | default('#3B82F6') }};
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+            max-width: 300px;
+
+            font-size: 18px;
+            font-weight: 500;
+            color: {{ style.text_color | default('#FFFFFF') }};
+            line-height: 1.4;
+        }
+
+        /* Arrow pointing down to target */
+        .callout-arrow {
+            position: absolute;
+            left: {{ target_x }}px;
+            top: {{ target_y - 30 }}px;
+            width: 0;
+            height: 0;
+            border-left: 12px solid transparent;
+            border-right: 12px solid transparent;
+            border-top: 16px solid {{ style.accent_color | default('#3B82F6') }};
+            transform: translateX(-12px);
+        }
+
+        /* Pulsing circle around target */
+        .target-indicator {
+            position: absolute;
+            left: {{ target_x - 20 }}px;
+            top: {{ target_y - 20 }}px;
+            width: 40px;
+            height: 40px;
+            border: 3px solid {{ style.accent_color | default('#3B82F6') }};
+            border-radius: 50%;
+            box-shadow: 0 0 20px {{ style.accent_color | default('#3B82F6') }}80;
+        }
+    </style>
+</head>
+<body>
+    <div class="callout-container">
+        <div class="callout-box">{{ text }}</div>
+    </div>
+    <div class="callout-arrow"></div>
+    <div class="target-indicator"></div>
+</body>
+</html>

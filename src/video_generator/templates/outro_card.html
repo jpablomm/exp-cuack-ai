@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            width: {{ width }}px;
+            height: {{ height }}px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: {{ style.background_color | default('linear-gradient(135deg, #0f172a 0%, #1e293b 100%)') }};
+            font-family: {{ style.font_family | default('Inter, system-ui, sans-serif') }};
+            color: {{ style.text_color | default('#FFFFFF') }};
+            overflow: hidden;
+        }
+
+        .container {
+            text-align: center;
+            padding: 60px;
+            max-width: 80%;
+        }
+
+        .title {
+            font-size: {{ style.title_size | default(64) }}px;
+            font-weight: 700;
+            margin-bottom: 24px;
+            text-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+            line-height: 1.2;
+        }
+
+        .accent-line {
+            width: 80px;
+            height: 4px;
+            background: {{ style.accent_color | default('#3B82F6') }};
+            margin: 32px auto;
+            border-radius: 2px;
+        }
+
+        .subtitle {
+            font-size: {{ style.subtitle_size | default(24) }}px;
+            font-weight: 400;
+            opacity: 0.7;
+            line-height: 1.4;
+        }
+
+        .logo {
+            margin-top: 48px;
+            opacity: 0.5;
+            font-size: 16px;
+            font-weight: 500;
+            letter-spacing: 2px;
+            text-transform: uppercase;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1 class="title">{{ title }}</h1>
+        {% if subtitle %}
+        <div class="accent-line"></div>
+        <p class="subtitle">{{ subtitle }}</p>
+        {% endif %}
+        <div class="logo">NEATIX VIDEO</div>
+    </div>
+</body>
+</html>
