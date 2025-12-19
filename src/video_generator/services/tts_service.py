@@ -112,13 +112,18 @@ class TTSService:
         script: NarrationScript,
         job_id: str,
         parallel: bool = True,
+        shot_durations: list[int] | None = None,
     ) -> str:
         """Synthesize all segments and combine into single audio file.
+
+        SYNC FIX: Each audio segment is padded with silence to match its
+        corresponding shot duration. This ensures audio and video stay in sync.
 
         Args:
             script: Narration script with segments
             job_id: Job ID
             parallel: Whether to synthesize segments in parallel
+            shot_durations: List of shot durations in ms (for audio-video sync)
 
         Returns:
             Path to combined audio file
@@ -140,9 +145,31 @@ class TTSService:
             for segment in script.segments:
                 await self.synthesize_segment(segment, job_id)
 
-        # Combine all segments into one audio file
+        # SYNC FIX: Pad each segment to match shot duration
+        padded_paths = []
+        for i, segment in enumerate(script.segments):
+            if segment.audio_path:
+                audio_path = Path(segment.audio_path)
+
+                # Get target duration from shot_durations if available
+                target_duration_ms = None
+                if shot_durations and i < len(shot_durations):
+                    target_duration_ms = shot_durations[i]
+
+                if target_duration_ms:
+                    # Pad audio to match shot duration
+                    padded_path = await self._pad_audio_to_duration(
+                        audio_path,
+                        target_duration_ms / 1000.0,  # Convert to seconds
+                        audio_dir / f"segment_{segment.shot_sequence:03d}_padded.mp3",
+                    )
+                    padded_paths.append(padded_path)
+                else:
+                    padded_paths.append(audio_path)
+
+        # Combine all padded segments into one audio file
         combined_path = await self._combine_audio_files(
-            [Path(s.audio_path) for s in script.segments if s.audio_path],
+            padded_paths,
             audio_dir / "combined.mp3",
         )
 
@@ -237,3 +264,67 @@ class TTSService:
             return 0.0
 
         return float(result.stdout.strip())
+
+    async def _pad_audio_to_duration(
+        self,
+        audio_path: Path,
+        target_duration: float,
+        output_path: Path,
+    ) -> Path:
+        """Pad audio with silence to match target duration.
+
+        SYNC FIX: This ensures each audio segment matches its corresponding
+        shot duration, keeping audio and video in sync across the entire video.
+
+        Args:
+            audio_path: Input audio file
+            target_duration: Target duration in seconds
+            output_path: Output file path
+
+        Returns:
+            Path to padded audio file
+        """
+        import subprocess
+
+        # Get actual audio duration
+        actual_duration = await self.get_audio_duration(audio_path)
+
+        if actual_duration <= 0:
+            logger.warning(f"Could not get duration for {audio_path}, using as-is")
+            return audio_path
+
+        # Calculate padding needed
+        padding_needed = target_duration - actual_duration
+
+        if padding_needed <= 0.05:  # Less than 50ms difference, no padding needed
+            if padding_needed < -0.5:  # Audio is more than 0.5s longer than shot
+                logger.warning(
+                    f"⚠️ Audio ({actual_duration:.2f}s) is longer than shot "
+                    f"({target_duration:.2f}s) by {-padding_needed:.2f}s"
+                )
+            return audio_path
+
+        logger.debug(
+            f"Padding audio from {actual_duration:.2f}s to {target_duration:.2f}s "
+            f"(+{padding_needed:.2f}s silence)"
+        )
+
+        # Use FFmpeg to add silence at the end
+        # apad filter adds silence, and atrim limits total duration
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i", str(audio_path),
+            "-af", f"apad=whole_dur={target_duration}",
+            "-c:a", "libmp3lame",
+            "-b:a", "192k",
+            str(output_path),
+        ]
+
+        result = subprocess.run(cmd, capture_output=True, text=True)
+
+        if result.returncode != 0:
+            logger.warning(f"FFmpeg padding failed: {result.stderr}, using original")
+            return audio_path
+
+        return output_path

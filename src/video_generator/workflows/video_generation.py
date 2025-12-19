@@ -74,16 +74,20 @@ NARRATION_GENERATOR_PROMPT = """You are a professional voiceover scriptwriter fo
 
 Given a shot plan, write natural, engaging narration for each shot.
 
-Guidelines:
-- Keep each segment concise (15-30 words per shot)
+## CRITICAL: Duration Constraints
+- Each shot has a duration in seconds shown in parentheses
+- You MUST respect the max words limit for each shot
+- At 180 words/minute speaking rate: 1 second ≈ 3 words
+- Example: A 3.0s shot can have max ~9 words
+
+## Guidelines
 - Use active voice and present tense
 - Sound natural, not robotic
-- Match timing to shot duration
 - Explain what's happening and why it matters
-- Avoid jargon unless necessary
-- Be helpful and friendly
+- Be concise - shorter is better
+- Avoid filler words
 
-The narration should guide the viewer through the demo smoothly.
+The narration must fit within the shot's duration when spoken at normal pace.
 """
 
 
@@ -539,8 +543,9 @@ class VideoGenerationWorkflow:
                 reasoning_effort="low",  # Narration is simpler
             )
 
+            # SYNC FIX: Calculate max words based on shot duration (3 words/second)
             shots_desc = "\n".join([
-                f"Shot {s.sequence}: {s.description} ({s.duration_ms / 1000:.1f}s)"
+                f"Shot {s.sequence}: {s.description} ({s.duration_ms / 1000:.1f}s, max ~{int(s.duration_ms / 1000 * 3)} words)"
                 for s in state["shots"]
             ])
 
@@ -551,7 +556,8 @@ class VideoGenerationWorkflow:
 **Shots:**
 {shots_desc}
 
-Write natural, engaging narration for each shot. Keep each segment concise (15-30 words).
+IMPORTANT: Each shot has a duration and max word count. At ~180 words/minute (3 words/second),
+you MUST stay within the word limits to avoid audio overlapping into the next shot.
 """
 
             result = await run_with_retry(agent, prompt)
@@ -587,7 +593,11 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
 
     @instrument_workflow("synthesize_audio")
     async def _synthesize_audio(self, state: VideoGenerationState) -> VideoGenerationState:
-        """Synthesize audio using TTS."""
+        """Synthesize audio using TTS.
+
+        SYNC FIX: Passes shot durations to TTS service so each audio segment
+        is padded with silence to match its corresponding shot duration.
+        """
         job = state["job"]
         job.update_status(VideoJobStatus.SYNTHESIZING, progress=75)
         job.current_step = "Synthesizing voiceover..."
@@ -600,7 +610,14 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
             tts = TTSService()
             script = state["narration_script"]
 
-            audio_path = await tts.synthesize_script(script, job.id)
+            # SYNC FIX: Extract shot durations for audio-video synchronization
+            shot_durations = [shot.duration_ms for shot in state["shots"]]
+
+            audio_path = await tts.synthesize_script(
+                script,
+                job.id,
+                shot_durations=shot_durations,
+            )
 
             state["audio_path"] = audio_path
             job.audio_path = audio_path

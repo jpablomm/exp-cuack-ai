@@ -346,6 +346,7 @@ class ShotExecutor:
         P0 Fix 1: Track action success/failure with ActionResult
         P0 Fix 2: Record cursor positions at action time for visualization
         P0 Fix 3: Record element bounds for auto-zoom
+        SYNC FIX: Pace actions across shot duration for proper timing
 
         Args:
             page: Playwright page
@@ -361,8 +362,39 @@ class ShotExecutor:
         results: list[ActionResult] = []
         shot_start_time = asyncio.get_event_loop().time()
 
+        # SYNC FIX: Calculate action pacing to spread actions across shot duration
+        # Count non-wait actions (wait actions already have their own timing)
+        active_actions = [a for a in planned_actions if a.type != ActionType.WAIT]
+        num_active_actions = len(active_actions)
+
+        # Reserve 15% at start and end for visual breathing room
+        usable_duration_ms = shot.duration_ms * 0.7
+        start_delay_ms = shot.duration_ms * 0.15
+
+        # Calculate interval between actions
+        if num_active_actions > 1:
+            action_interval_ms = usable_duration_ms / (num_active_actions - 1)
+        else:
+            action_interval_ms = 0
+
+        active_action_index = 0
+
         for i, action in enumerate(planned_actions):
-            # Calculate timestamp relative to shot start
+            # SYNC FIX: Wait until the scheduled time for this action
+            if action.type != ActionType.WAIT:
+                # Calculate when this action should execute
+                target_time_ms = start_delay_ms + (active_action_index * action_interval_ms)
+                current_time = asyncio.get_event_loop().time()
+                elapsed_ms = (current_time - shot_start_time) * 1000
+
+                # Wait if we're ahead of schedule
+                if elapsed_ms < target_time_ms:
+                    wait_time_s = (target_time_ms - elapsed_ms) / 1000
+                    await asyncio.sleep(wait_time_s)
+
+                active_action_index += 1
+
+            # Calculate timestamp relative to shot start (after any waiting)
             current_time = asyncio.get_event_loop().time()
             timestamp_ms = int((current_time - shot_start_time) * 1000)
 
