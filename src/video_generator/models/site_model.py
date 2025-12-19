@@ -16,12 +16,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from video_generator.models.brand_colors import BrandColors
-
 
 # =============================================================================
 # Enums
@@ -79,6 +78,32 @@ class ActionType(str, Enum):
 
 
 # =============================================================================
+# CDP Models
+# =============================================================================
+
+
+class BoundingBox(BaseModel):
+    """Element bounding box from CDP layout snapshot.
+
+    Used for CDP-based action execution where we click at coordinates
+    instead of using Playwright locator resolution.
+    """
+
+    x: float = Field(description="Left edge in viewport CSS pixels")
+    y: float = Field(description="Top edge in viewport CSS pixels")
+    width: float = Field(description="Width in CSS pixels")
+    height: float = Field(description="Height in CSS pixels")
+
+    def center(self) -> tuple[float, float]:
+        """Get center coordinates for clicking."""
+        return (self.x + self.width / 2, self.y + self.height / 2)
+
+    def contains_point(self, px: float, py: float) -> bool:
+        """Check if point is inside the bounding box."""
+        return self.x <= px <= self.x + self.width and self.y <= py <= self.y + self.height
+
+
+# =============================================================================
 # Element Models
 # =============================================================================
 
@@ -127,8 +152,38 @@ class SiteElement(BaseModel):
     is_visible: bool = Field(default=True)
     is_disabled: bool = Field(default=False)
 
+    # CDP-native fields for stable element identification
+    # These enable direct action execution without locator resolution
+    backend_node_id: int | None = Field(
+        default=None,
+        description="CDP BackendNodeId - unique renderer-local identifier",
+    )
+    bounding_box: BoundingBox | None = Field(
+        default=None,
+        description="Element's absolute position and size in viewport",
+    )
+    frame_id: str | None = Field(
+        default=None,
+        description="CDP FrameId for cross-origin iframe support",
+    )
+    landmark_context: str | None = Field(
+        default=None,
+        description="Parent landmark role: navigation|main|form|banner|contentinfo",
+    )
+
     def __hash__(self):
         return hash(self.id)
+
+    def has_cdp_identity(self) -> bool:
+        """Check if this element has CDP-based identification."""
+        return self.backend_node_id is not None
+
+    def get_click_coordinates(self) -> tuple[int, int] | None:
+        """Get center coordinates for CDP click dispatch."""
+        if self.bounding_box:
+            cx, cy = self.bounding_box.center()
+            return (int(cx), int(cy))
+        return None
 
 
 class FormField(BaseModel):
@@ -372,7 +427,7 @@ class SiteModel(BaseModel):
             # Links
             links = page.get_links()
             if links:
-                link_str = ", ".join([f"{l.id}='{l.name}'" for l in links[:10]])
+                link_str = ", ".join([f"{lnk.id}='{lnk.name}'" for lnk in links[:10]])
                 lines.append(f"  Links: [{link_str}]")
 
             # Inputs

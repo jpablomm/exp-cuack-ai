@@ -21,25 +21,27 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from playwright.async_api import Page, Locator
+from playwright.async_api import Locator, Page
 
 from video_generator.config import get_settings
+from video_generator.models.shot import (
+    ActionResult,
+    CapturedFrame,
+    CinematographyEffect,
+    Shot,
+    ShotAction,
+    ShotActionType,
+)
 from video_generator.models.site_model import (
     ActionType,
     PlannedAction,
     PlannedShot,
     ShotPlan,
+    SiteElement,
     SiteModel,
 )
-from video_generator.models.shot import (
-    Shot,
-    ShotAction,
-    ShotActionType,
-    CapturedFrame,
-    CinematographyEffect,
-    ActionResult,
-)
 from video_generator.services.browser_service import BrowserService, get_browser_service
+from video_generator.services.cdp_service import CDPService
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -471,9 +473,10 @@ class ShotExecutor:
     ) -> bool:
         """Execute a single action and return success/failure.
 
-        P0 Fix 1: Returns True if action succeeded, False if it failed.
-        This is used to track which actions actually executed so we can
-        hide step labels for shots where all actions failed.
+        Execution priority:
+        1. CDP coordinates (if element has bounding_box) - no strict mode violations
+        2. CDP backend_node_id (if available) - stable element reference
+        3. Playwright locator (fallback) - may hit strict mode violations
 
         Args:
             page: Playwright page
@@ -484,70 +487,231 @@ class ShotExecutor:
             True if action succeeded, False otherwise
         """
         try:
-            # Get locator from element ID
-            locator = None
+            element = None
             if action.element_id:
                 element = site_model.get_element(action.element_id)
-                if element:
-                    locator = self._resolve_locator(page, element.locator)
-                else:
+                if not element:
                     logger.warning(f"Element not found: {action.element_id}")
                     return False
 
-            # Execute based on action type
+            # Priority 1: CDP with pre-computed bounding box coordinates
+            if element and element.bounding_box:
+                result = await self._execute_with_cdp_coordinates(page, action, element)
+                if result:
+                    return True
+                # Fall through to try other methods
+
+            # Priority 2: CDP with backend_node_id lookup
+            if element and element.has_cdp_identity():
+                result = await self._execute_with_cdp_element(page, action, element)
+                if result:
+                    return True
+                logger.debug(f"CDP execution failed for {element.id}, trying locator fallback")
+
+            # Priority 3: Playwright locator fallback
+            return await self._execute_with_locator(page, action, element)
+
+        except Exception as e:
+            logger.warning(f"Action execution failed: {e}")
+            return False
+
+    async def _execute_with_cdp_coordinates(
+        self,
+        page: Page,
+        action: PlannedAction,
+        element: SiteElement,
+    ) -> bool:
+        """Execute action using pre-computed CDP bounding box coordinates.
+
+        This is the fastest and most reliable method - no locator resolution needed.
+        """
+        if not element.bounding_box:
+            return False
+
+        cdp = CDPService(page)
+        await cdp.connect()
+
+        try:
+            x, y = element.bounding_box.center()
+            x, y = int(x), int(y)
+
             if action.type == ActionType.CLICK:
-                if locator:
-                    await locator.click(timeout=10000)
-                    await asyncio.sleep(action.duration_ms / 1000)
-                    return True
-                return False
+                # Scroll element into view if needed
+                viewport_height = settings.playwright_viewport_height
+                if y < 0 or y > viewport_height:
+                    scroll_to = y - viewport_height // 2
+                    await page.evaluate(f"window.scrollTo(0, {scroll_to})")
+                    await asyncio.sleep(0.2)
+                    # Recalculate y after scroll
+                    y = int(element.bounding_box.y + element.bounding_box.height / 2) - scroll_to
 
-            elif action.type == ActionType.TYPE:
-                if locator and action.value:
-                    await locator.fill("")  # Clear first
-                    await locator.press_sequentially(action.value, delay=50)
-                    await asyncio.sleep(action.duration_ms / 1000)
-                    return True
-                return False
-
-            elif action.type == ActionType.SCROLL:
-                scroll_value = action.value or "300"
-                if scroll_value.lower() == "down":
-                    scroll_amount = 400
-                elif scroll_value.lower() == "up":
-                    scroll_amount = -400
-                else:
-                    try:
-                        scroll_amount = int(scroll_value)
-                    except ValueError:
-                        scroll_amount = 300
-                await page.evaluate(f"window.scrollBy(0, {scroll_amount})")
+                await cdp.click_at_coordinates(x, y)
                 await asyncio.sleep(action.duration_ms / 1000)
                 return True
 
-            elif action.type == ActionType.HOVER:
-                if locator:
-                    await locator.hover(timeout=10000)
+            elif action.type == ActionType.TYPE:
+                if action.value:
+                    await cdp.click_at_coordinates(x, y)
+                    await asyncio.sleep(0.1)
+                    await cdp.type_text(action.value)
                     await asyncio.sleep(action.duration_ms / 1000)
                     return True
                 return False
+
+            elif action.type == ActionType.HOVER:
+                await page.mouse.move(x, y)
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.SCROLL:
+                return await self._execute_scroll(page, action)
 
             elif action.type == ActionType.WAIT:
                 await asyncio.sleep(action.duration_ms / 1000)
                 return True
 
             elif action.type == ActionType.NAVIGATE:
-                if action.value:
-                    await page.goto(action.value, wait_until="domcontentloaded")
-                    await asyncio.sleep(action.duration_ms / 1000)
-                    return True
-                return False
+                return await self._execute_navigate(page, action)
 
             return False
 
         except Exception as e:
-            logger.warning(f"Action execution failed: {e}")
+            logger.debug(f"CDP coordinates execution failed: {e}")
             return False
+        finally:
+            await cdp.disconnect()
+
+    async def _execute_with_cdp_element(
+        self,
+        page: Page,
+        action: PlannedAction,
+        element: SiteElement,
+    ) -> bool:
+        """Execute action using CDP backend_node_id with fresh bounds lookup."""
+        if not element.backend_node_id:
+            return False
+
+        cdp = CDPService(page)
+        await cdp.connect()
+
+        try:
+            # Check if element is still valid (not stale)
+            if not await cdp.is_element_valid(element.backend_node_id):
+                logger.debug(f"Element {element.id} is stale, CDP execution skipped")
+                return False
+
+            if action.type == ActionType.CLICK:
+                await cdp.click_element(element.backend_node_id)
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.TYPE:
+                if action.value:
+                    # Click to focus, then type
+                    await cdp.click_element(element.backend_node_id)
+                    await asyncio.sleep(0.1)
+                    await cdp.type_text(action.value)
+                    await asyncio.sleep(action.duration_ms / 1000)
+                    return True
+                return False
+
+            elif action.type == ActionType.HOVER:
+                # Get fresh bounds and move mouse there
+                bounds = await cdp.get_element_bounds(element.backend_node_id)
+                if bounds:
+                    x = int(bounds[0] + bounds[2] / 2)
+                    y = int(bounds[1] + bounds[3] / 2)
+                    await page.mouse.move(x, y)
+                    await asyncio.sleep(action.duration_ms / 1000)
+                    return True
+                return False
+
+            elif action.type == ActionType.SCROLL:
+                return await self._execute_scroll(page, action)
+
+            elif action.type == ActionType.WAIT:
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.NAVIGATE:
+                return await self._execute_navigate(page, action)
+
+            return False
+
+        except Exception as e:
+            logger.debug(f"CDP element execution failed: {e}")
+            return False
+        finally:
+            await cdp.disconnect()
+
+    async def _execute_with_locator(
+        self,
+        page: Page,
+        action: PlannedAction,
+        element: SiteElement | None,
+    ) -> bool:
+        """Execute action using Playwright locator (fallback method)."""
+        locator = None
+        if element:
+            locator = self._resolve_locator(page, element.locator)
+
+        if action.type == ActionType.CLICK:
+            if locator:
+                await locator.click(timeout=10000)
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+            return False
+
+        elif action.type == ActionType.TYPE:
+            if locator and action.value:
+                await locator.fill("")  # Clear first
+                await locator.press_sequentially(action.value, delay=50)
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+            return False
+
+        elif action.type == ActionType.SCROLL:
+            return await self._execute_scroll(page, action)
+
+        elif action.type == ActionType.HOVER:
+            if locator:
+                await locator.hover(timeout=10000)
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+            return False
+
+        elif action.type == ActionType.WAIT:
+            await asyncio.sleep(action.duration_ms / 1000)
+            return True
+
+        elif action.type == ActionType.NAVIGATE:
+            return await self._execute_navigate(page, action)
+
+        return False
+
+    async def _execute_scroll(self, page: Page, action: PlannedAction) -> bool:
+        """Execute scroll action."""
+        scroll_value = action.value or "300"
+        if scroll_value.lower() == "down":
+            scroll_amount = 400
+        elif scroll_value.lower() == "up":
+            scroll_amount = -400
+        else:
+            try:
+                scroll_amount = int(scroll_value)
+            except ValueError:
+                scroll_amount = 300
+        await page.evaluate(f"window.scrollBy(0, {scroll_amount})")
+        await asyncio.sleep(action.duration_ms / 1000)
+        return True
+
+    async def _execute_navigate(self, page: Page, action: PlannedAction) -> bool:
+        """Execute navigate action."""
+        if action.value:
+            await page.goto(action.value, wait_until="domcontentloaded")
+            await asyncio.sleep(action.duration_ms / 1000)
+            return True
+        return False
 
     async def _execute_action(
         self,

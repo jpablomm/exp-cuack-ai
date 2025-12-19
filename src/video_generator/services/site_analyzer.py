@@ -24,7 +24,7 @@ from playwright.async_api import Page
 
 from video_generator.config import get_settings
 from video_generator.models.site_model import (
-    ActionType,
+    BoundingBox,
     ElementRole,
     FormField,
     NavigationPath,
@@ -34,8 +34,9 @@ from video_generator.models.site_model import (
     SiteModel,
     SitePage,
 )
-from video_generator.services.browser_service import BrowserService, get_browser_service
 from video_generator.services.brand_color_extractor import BrandColorExtractor
+from video_generator.services.browser_service import BrowserService, get_browser_service
+from video_generator.services.cdp_service import CDPService
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -112,11 +113,13 @@ class SiteAnalyzer:
         max_pages: int = 10,
         max_depth: int = 3,
         extract_brand_colors: bool = True,
+        use_cdp: bool = True,
     ):
         self._browser_service = browser_service
         self.max_pages = max_pages
         self.max_depth = max_depth
         self.extract_brand_colors = extract_brand_colors
+        self.use_cdp = use_cdp
         self._visited_urls: set[str] = set()
         self._element_counter: int = 0
         self._color_extractor = BrandColorExtractor()
@@ -267,21 +270,31 @@ class SiteAnalyzer:
         url: str,
         goal: str,
     ) -> SitePage:
-        """Analyze a single page using DOM-based element extraction.
+        """Analyze a single page using CDP or DOM-based element extraction.
 
-        Note: page.accessibility.snapshot() was removed from Playwright.
-        We now use JavaScript-based DOM extraction with get_by_role locators.
+        Priority:
+        1. CDP extraction (stable backend_node_id + bounding boxes)
+        2. JS DOM extraction (fallback if CDP fails)
         """
         parsed_url = urlparse(url)
         title = await page.title()
 
-        # Extract elements from DOM using JavaScript
+        # Extract elements - try CDP first, fall back to JS
         elements: list[SiteElement] = []
-        try:
-            elements = await self._extract_elements_from_dom(page, url)
-            logger.debug(f"Extracted {len(elements)} elements from {url}")
-        except Exception as e:
-            logger.warning(f"Failed to extract elements: {e}")
+
+        if self.use_cdp:
+            try:
+                elements = await self._extract_elements_with_cdp(page, url)
+                logger.debug(f"CDP: Extracted {len(elements)} elements from {url}")
+            except Exception as e:
+                logger.warning(f"CDP extraction failed, falling back to JS: {e}")
+
+        if not elements:
+            try:
+                elements = await self._extract_elements_from_dom(page, url)
+                logger.debug(f"JS: Extracted {len(elements)} elements from {url}")
+            except Exception as e:
+                logger.warning(f"Failed to extract elements: {e}")
 
         # Detect page type
         page_type = self._detect_page_type(parsed_url.path, title, elements)
@@ -308,6 +321,108 @@ class SiteAnalyzer:
             has_footer=False,
             analyzed_at=datetime.utcnow(),
             element_count=len(elements),
+        )
+
+    async def _extract_elements_with_cdp(
+        self,
+        page: Page,
+        page_url: str,
+    ) -> list[SiteElement]:
+        """Extract interactive elements using CDP (Chrome DevTools Protocol).
+
+        This method uses CDP's DOMSnapshot and Accessibility APIs to get:
+        - backend_node_id: Unique identifier for each DOM element
+        - bounding_box: Element's position and size for coordinate-based clicking
+        - landmark_context: Parent landmark role for disambiguation
+
+        This eliminates Playwright strict mode violations by using coordinates
+        instead of locator resolution.
+        """
+        cdp = CDPService(page)
+        await cdp.connect()
+
+        try:
+            # Parallel extraction of DOM snapshot + accessibility tree
+            cdp_elements = await cdp.extract_elements_parallel()
+
+            # Convert CDPElements to SiteElements
+            elements: list[SiteElement] = []
+            for cdp_el in cdp_elements:
+                element = self._convert_cdp_element(cdp_el, page_url)
+                if element:
+                    elements.append(element)
+
+            logger.debug(
+                f"CDP extraction: {len(cdp_elements)} raw elements → "
+                f"{len(elements)} SiteElements"
+            )
+
+            return elements
+
+        finally:
+            await cdp.disconnect()
+
+    def _convert_cdp_element(
+        self,
+        cdp_el: Any,  # CDPElement from cdp_service
+        page_url: str,
+    ) -> SiteElement | None:
+        """Convert a CDPElement to a SiteElement.
+
+        Populates BOTH legacy fields (for fallback) AND CDP fields (for primary use).
+        """
+        # Map CDP role to our ElementRole enum
+        role_str = cdp_el.role or ""
+        element_role = ARIA_ROLE_MAP.get(role_str.lower())
+
+        # Only keep interactive elements
+        if not element_role:
+            return None
+
+        name = cdp_el.name or ""
+        if not name:
+            return None
+
+        # Generate unique ID
+        element_id = self._generate_element_id(role_str, name)
+
+        # Build fallback Playwright locator string
+        escaped_name = self._escape_name(name)
+        locator_str = f"get_by_role('{role_str}', name='{escaped_name}')"
+
+        # Build bounding box from CDP bounds (x, y, width, height)
+        bounding_box = None
+        if cdp_el.bounds:
+            x, y, w, h = cdp_el.bounds
+            if w > 0 and h > 0:
+                bounding_box = BoundingBox(x=x, y=y, width=w, height=h)
+
+        # Determine if this is a navigation link
+        is_navigation = role_str.lower() == "link"
+        navigates_to = None
+
+        # Try to get href from attributes
+        if is_navigation and cdp_el.attributes:
+            href = cdp_el.attributes.get("href", "")
+            if href and not href.startswith(("javascript:", "#")):
+                navigates_to = href
+
+        return SiteElement(
+            id=element_id,
+            locator=locator_str,
+            role=element_role,
+            name=name,
+            page_url=page_url,
+            is_primary=self._is_primary_element(role_str, name),
+            is_navigation=is_navigation,
+            navigates_to=navigates_to,
+            is_visible=True,
+            is_disabled=False,
+            # CDP-specific fields for stable identification
+            backend_node_id=cdp_el.backend_node_id,
+            bounding_box=bounding_box,
+            frame_id=cdp_el.frame_id,
+            landmark_context=cdp_el.landmark_type,
         )
 
     async def _extract_elements_from_dom(
