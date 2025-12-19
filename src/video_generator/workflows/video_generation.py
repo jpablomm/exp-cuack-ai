@@ -1,4 +1,10 @@
-"""LangGraph workflow for video generation."""
+"""LangGraph workflow for video generation.
+
+Architecture:
+    analyze_site → plan_shots → execute_shots → apply_cinematography
+                                                      ↓
+    upload_video ← render_video ← synthesize_audio ← generate_narration
+"""
 
 import asyncio
 import logging
@@ -8,23 +14,18 @@ from typing import Any, TypedDict
 from langgraph.graph import StateGraph, END
 
 from video_generator.config import get_settings
-from video_generator.models.video_job import VideoJob, VideoJobStatus, VideoJobConfig
-from video_generator.models.shot import Shot, ShotAction, ShotActionType, CinematographyEffect
+from video_generator.models.video_job import VideoJob, VideoJobStatus
+from video_generator.models.shot import Shot, CinematographyEffect
 from video_generator.models.narration import NarrationScript, NarrationSegment
 from video_generator.models.overlay import (
     VideoOverlays,
-    VideoOverlayConfig,
     Overlay,
     OverlayType,
     OverlayPosition,
     OverlayStyle,
 )
-from video_generator.models.agent_results import (
-    ShotPlanResult,
-    PlannedShot,
-    NarrationScriptResult,
-    ActionParsed,
-)
+from video_generator.models.site_model import SiteModel, ShotPlan
+from video_generator.models.agent_results import NarrationScriptResult
 from video_generator.utils.pydantic_agent import create_agent, run_with_retry
 from video_generator.utils.logfire_config import instrument_workflow
 
@@ -39,71 +40,34 @@ class VideoGenerationState(TypedDict):
     """State for video generation workflow."""
 
     job: VideoJob
-    page_content: dict[str, Any] | None
-    page_semantics: dict[str, Any] | None  # A11y-based page analysis
-    shot_plan: ShotPlanResult | None
+
+    # Site analysis (new architecture)
+    site_model: SiteModel | None
+    shot_plan: ShotPlan | None
+
+    # Execution results
     shots: list[Shot]
-    element_positions: dict[str, dict[str, int]]  # Selector -> {x, y, width, height}
-    cursor_positions: list[tuple[int, int]]  # Cursor positions for animation
-    video_overlays: VideoOverlays | None  # Overlay configuration and state
+    element_positions: dict[str, dict[str, int]]  # element_id -> {x, y, width, height}
+    cursor_positions: list[tuple[int, int]]
+
+    # Overlays and effects
+    video_overlays: VideoOverlays | None
+
+    # Narration and audio
     narration_script: NarrationScript | None
     audio_path: str | None
+
+    # Output
     video_path: str | None
     video_url: str | None
+
+    # Control flow
     error: str | None
     next: str
 
 
 # ==================== System Prompts ====================
 
-
-SHOT_PLANNER_PROMPT = """You are a professional video producer creating engaging product demo videos.
-
-Given a URL, goal, and semantic page analysis, plan a sequence of INTERACTIVE shots that demonstrate the product.
-
-**CRITICAL: Make videos visually engaging with REAL interactions:**
-- SCROLL to reveal content below the fold
-- HOVER over menus and interactive elements
-- CLICK buttons, links, and form elements
-- TYPE in form fields with example content
-- ZOOM into important UI elements (specify focus_element)
-- HIGHLIGHT key areas (specify highlight_elements)
-
-**Semantic Page Data:**
-You'll receive accessibility tree data with:
-- Page type (product, dashboard, form, etc.)
-- Buttons with their accessible names
-- Links, inputs, and other interactive elements
-
-**Shot Structure:**
-Each shot MUST have 1-3 actions. Never have a shot with 0 actions.
-
-Good shot examples:
-1. "Overview the page" -> [scroll down 300px, pause]
-2. "Focus on navigation" -> [hover menu, click Settings link]
-3. "Fill the form" -> [click textbox, type 'demo@example.com']
-4. "Submit the form" -> [click Submit button, wait for response]
-
-Bad shot (avoid):
-- "Look at the page" with no actions (boring, static)
-
-**Element References:**
-Use accessible names from the analysis:
-- "click on the button 'Create Project'" -> get_by_role('button', name='Create Project')
-- "type in the textbox 'Email'" -> get_by_role('textbox', name='Email')
-- "hover over the link 'Settings'" -> get_by_role('link', name='Settings')
-
-**Video Flow:**
-1. OVERVIEW: Scroll/pan to show the full page
-2. INTERACTION: Demonstrate the main feature with clicks/typing
-3. RESULT: Show what happens after the action
-4. CONCLUSION: Final state or next steps
-
-**Cinematography:**
-- Use focus_element for zoom effects on important UI
-- Use highlight_elements to draw attention to key areas
-- Keep shot durations 2-5 seconds (longer for typing)
-"""
 
 NARRATION_GENERATOR_PROMPT = """You are a professional voiceover scriptwriter for product demo videos.
 
@@ -121,35 +85,24 @@ Guidelines:
 The narration should guide the viewer through the demo smoothly.
 """
 
-ACTION_PARSER_PROMPT = """You are a technical assistant that converts natural language actions into structured Playwright commands.
 
-Given an action description, extract:
-- action_type: click, type, scroll, hover, wait, navigate
-- selector: Playwright selector - prefer get_by_role() for accessible names
-- value: for type actions, the text to enter; for scroll, the pixel amount
-- duration_ms: how long the action should take (500ms default, longer for typing)
-
-Selector patterns (in order of preference):
-1. get_by_role('button', name='Submit') - for buttons with accessible names
-2. get_by_role('link', name='Settings') - for links
-3. get_by_role('textbox', name='Email') - for input fields
-4. get_by_label('Password') - for labeled inputs
-5. button:has-text('Create') - fallback for text matching
-
-Examples:
-- "click on the button 'Create Project'" -> action_type: click, selector: get_by_role('button', name='Create Project')
-- "click the link 'Settings'" -> action_type: click, selector: get_by_role('link', name='Settings')
-- "type 'hello' in the textbox 'Search'" -> action_type: type, selector: get_by_role('textbox', name='Search'), value: hello
-- "scroll down 500 pixels" -> action_type: scroll, value: 500
-- "click the Submit button" -> action_type: click, selector: get_by_role('button', name='Submit')
-"""
-
-
-# ==================== Workflow Nodes ====================
+# ==================== Workflow Class ====================
 
 
 class VideoGenerationWorkflow:
-    """LangGraph workflow for generating demo videos."""
+    """LangGraph workflow for generating demo videos.
+
+    New architecture uses SiteModel for element-based planning:
+    1. analyze_site: Build SiteModel with element registry
+    2. plan_shots: Plan using element IDs (1 LLM call)
+    3. execute_shots: Look up locators, capture frames (0 LLM calls)
+    4. apply_cinematography: Add visual effects
+    5. apply_overlays: Add intro/outro cards
+    6. generate_narration: Write voiceover script
+    7. synthesize_audio: TTS
+    8. render_video: FFmpeg
+    9. upload_video: GCS or local
+    """
 
     def __init__(self):
         """Initialize the workflow."""
@@ -160,8 +113,9 @@ class VideoGenerationWorkflow:
         workflow = StateGraph(VideoGenerationState)
 
         # Add nodes
+        workflow.add_node("analyze_site", self._analyze_site)
         workflow.add_node("plan_shots", self._plan_shots)
-        workflow.add_node("capture_frames", self._capture_frames)
+        workflow.add_node("execute_shots", self._execute_shots)
         workflow.add_node("apply_cinematography", self._apply_cinematography)
         workflow.add_node("apply_overlays", self._apply_overlays)
         workflow.add_node("generate_narration", self._generate_narration)
@@ -171,70 +125,55 @@ class VideoGenerationWorkflow:
         workflow.add_node("handle_error", self._handle_error)
 
         # Set entry point
-        workflow.set_entry_point("plan_shots")
+        workflow.set_entry_point("analyze_site")
 
-        # Add edges
+        # Add edges with error handling
         workflow.add_conditional_edges(
-            "plan_shots",
-            self._route_after_planning,
-            {
-                "capture": "capture_frames",
-                "error": "handle_error",
-            },
+            "analyze_site",
+            lambda s: "error" if s.get("error") else "plan",
+            {"plan": "plan_shots", "error": "handle_error"},
         )
 
         workflow.add_conditional_edges(
-            "capture_frames",
-            self._route_after_capture,
-            {
-                "cinematography": "apply_cinematography",
-                "error": "handle_error",
-            },
+            "plan_shots",
+            lambda s: "error" if s.get("error") else "execute",
+            {"execute": "execute_shots", "error": "handle_error"},
+        )
+
+        workflow.add_conditional_edges(
+            "execute_shots",
+            lambda s: "error" if s.get("error") else "cinematography",
+            {"cinematography": "apply_cinematography", "error": "handle_error"},
         )
 
         workflow.add_conditional_edges(
             "apply_cinematography",
-            self._route_after_cinematography,
-            {
-                "overlays": "apply_overlays",
-                "error": "handle_error",
-            },
+            lambda s: "error" if s.get("error") else "overlays",
+            {"overlays": "apply_overlays", "error": "handle_error"},
         )
 
         workflow.add_conditional_edges(
             "apply_overlays",
-            self._route_after_overlays,
-            {
-                "narration": "generate_narration",
-                "error": "handle_error",
-            },
+            lambda s: "error" if s.get("error") else "narration",
+            {"narration": "generate_narration", "error": "handle_error"},
         )
 
         workflow.add_conditional_edges(
             "generate_narration",
-            self._route_after_narration,
-            {
-                "synthesize": "synthesize_audio",
-                "error": "handle_error",
-            },
+            lambda s: "error" if s.get("error") else "synthesize",
+            {"synthesize": "synthesize_audio", "error": "handle_error"},
         )
 
         workflow.add_conditional_edges(
             "synthesize_audio",
-            self._route_after_synthesis,
-            {
-                "render": "render_video",
-                "error": "handle_error",
-            },
+            lambda s: "error" if s.get("error") else "render",
+            {"render": "render_video", "error": "handle_error"},
         )
 
         workflow.add_conditional_edges(
             "render_video",
-            self._route_after_render,
-            {
-                "upload": "upload_video",
-                "error": "handle_error",
-            },
+            lambda s: "error" if s.get("error") else "upload",
+            {"upload": "upload_video", "error": "handle_error"},
         )
 
         workflow.add_edge("upload_video", END)
@@ -242,113 +181,76 @@ class VideoGenerationWorkflow:
 
         return workflow.compile()
 
-    # ==================== Routing Functions ====================
-
-    def _route_after_planning(self, state: VideoGenerationState) -> str:
-        return "error" if state.get("error") else "capture"
-
-    def _route_after_capture(self, state: VideoGenerationState) -> str:
-        return "error" if state.get("error") else "cinematography"
-
-    def _route_after_cinematography(self, state: VideoGenerationState) -> str:
-        return "error" if state.get("error") else "overlays"
-
-    def _route_after_overlays(self, state: VideoGenerationState) -> str:
-        return "error" if state.get("error") else "narration"
-
-    def _route_after_narration(self, state: VideoGenerationState) -> str:
-        return "error" if state.get("error") else "synthesize"
-
-    def _route_after_synthesis(self, state: VideoGenerationState) -> str:
-        return "error" if state.get("error") else "render"
-
-    def _route_after_render(self, state: VideoGenerationState) -> str:
-        return "error" if state.get("error") else "upload"
-
     # ==================== Workflow Nodes ====================
 
-    @instrument_workflow("plan_shots")
-    async def _plan_shots(self, state: VideoGenerationState) -> VideoGenerationState:
-        """Plan the video shots using AI with semantic page analysis.
+    @instrument_workflow("analyze_site")
+    async def _analyze_site(self, state: VideoGenerationState) -> VideoGenerationState:
+        """Analyze the website and build SiteModel with element registry.
 
-        Uses accessibility tree for 80% token reduction and better element identification.
+        This is the key optimization - we build a complete understanding of
+        the site upfront, including all interactive elements with their
+        Playwright locators.
         """
         job = state["job"]
         job.update_status(VideoJobStatus.PLANNING, progress=5)
-        job.current_step = "Analyzing page structure..."
+        job.current_step = "Analyzing website structure..."
+
+        logger.info(f"Analyzing site for job {job.id}: {job.config.url}")
+
+        try:
+            from video_generator.services.site_analyzer import SiteAnalyzer
+
+            analyzer = SiteAnalyzer(max_pages=5, max_depth=2)
+            site_model = await analyzer.analyze(
+                url=job.config.url,
+                goal=job.config.goal,
+                cookies=job.config.cookies,
+            )
+
+            state["site_model"] = site_model
+            job.update_status(VideoJobStatus.PLANNING, progress=15)
+
+            logger.info(
+                f"Site analysis complete: {site_model.total_pages} pages, "
+                f"{site_model.total_elements} elements, {site_model.total_forms} forms"
+            )
+
+        except Exception as e:
+            logger.error(f"Site analysis failed: {e}")
+            state["error"] = f"Site analysis failed: {e}"
+
+        return state
+
+    @instrument_workflow("plan_shots")
+    async def _plan_shots(self, state: VideoGenerationState) -> VideoGenerationState:
+        """Plan video shots using element IDs from SiteModel.
+
+        Single LLM call - no action parsing needed!
+        """
+        job = state["job"]
+        job.update_status(VideoJobStatus.PLANNING, progress=20)
+        job.current_step = "Planning video shots..."
 
         logger.info(f"Planning shots for job {job.id}")
 
         try:
-            # Get semantic page analysis (80% token reduction vs raw HTML)
-            from video_generator.services.browser_service import get_browser_service
+            from video_generator.services.shot_planner import ShotPlanner
 
-            browser = await get_browser_service()
+            site_model = state["site_model"]
+            if not site_model:
+                raise ValueError("Site model not available")
 
-            async with browser.new_page(cookies=job.config.cookies) as page:
-                await browser.navigate(page, job.config.url)
-
-                # Get both: semantics for AI, raw content for fallback
-                page_context = await browser.get_page_context_for_ai(page)
-                page_content = await browser.get_page_content(page)
-
-            state["page_content"] = page_content
-            state["page_semantics"] = {
-                "page_type": page_context.get("page_type"),
-                "form_purpose": page_context.get("form_purpose"),
-                "total_elements": page_context.get("total_elements"),
-                "has_navigation": page_context.get("has_navigation"),
-                "has_form": page_context.get("has_form"),
-                "buttons": page_context.get("buttons", []),
-                "links": page_context.get("links", []),
-                "inputs": page_context.get("inputs", []),
-            }
-
-            job.current_step = "Planning video shots..."
-
-            # Create shot planning agent
-            agent = create_agent(
-                result_type=ShotPlanResult,
-                system_prompt=SHOT_PLANNER_PROMPT,
+            planner = ShotPlanner(reasoning_effort=settings.gpt5_reasoning_effort)
+            shot_plan = await planner.plan(
+                site_model=site_model,
+                goal=job.config.goal,
+                max_shots=job.config.max_shots,
             )
 
-            # Build planning prompt with semantic data (compact, token-efficient)
-            prompt = f"""Plan a demo video for the following:
+            state["shot_plan"] = shot_plan
+            job.update_status(VideoJobStatus.PLANNING, progress=30)
 
-**URL:** {job.config.url}
-**Goal:** {job.config.goal}
-**Max Shots:** {job.config.max_shots}
-
-**Page Analysis (from accessibility tree):**
-{page_context.get('prompt_context', '')}
-
-**Additional Context:**
-Page Title: {page_content['title']}
-
-Create a shot-by-shot plan that demonstrates: {job.config.goal}
-
-Use the exact button and element names shown above for actions.
-"""
-
-            # Run planning agent
-            result = await run_with_retry(agent, prompt)
-            state["shot_plan"] = result
-
-            # Convert planned shots to Shot models
-            shots = []
-            for planned in result.shots:
-                shot = await self._convert_planned_shot(planned, job.config.url)
-                shots.append(shot)
-
-            state["shots"] = shots
-            job.shot_list = [s.model_dump() for s in shots]
-            job.update_status(VideoJobStatus.PLANNING, progress=15)
-
-            logger.info(
-                f"Planned {len(shots)} shots for job {job.id} "
-                f"(page_type={page_context.get('page_type')}, "
-                f"elements={page_context.get('total_elements')})"
-            )
+            logger.info(f"Planned {len(shot_plan.shots)} shots")
 
         except Exception as e:
             logger.error(f"Shot planning failed: {e}")
@@ -356,63 +258,49 @@ Use the exact button and element names shown above for actions.
 
         return state
 
-    @instrument_workflow("capture_frames")
-    async def _capture_frames(self, state: VideoGenerationState) -> VideoGenerationState:
-        """Capture frames for all shots while tracking element positions."""
+    @instrument_workflow("execute_shots")
+    async def _execute_shots(self, state: VideoGenerationState) -> VideoGenerationState:
+        """Execute planned shots and capture frames.
+
+        No LLM calls - just look up locators from SiteModel registry.
+        """
         job = state["job"]
-        job.update_status(VideoJobStatus.CAPTURING, progress=20)
+        job.update_status(VideoJobStatus.CAPTURING, progress=35)
         job.current_step = "Capturing video frames..."
 
-        logger.info(f"Capturing frames for job {job.id}")
+        logger.info(f"Executing shots for job {job.id}")
 
         try:
-            from video_generator.services.frame_capture import FrameCaptureService
-            from video_generator.services.browser_service import get_browser_service
+            from video_generator.services.shot_executor import ShotExecutor
 
-            capture_service = FrameCaptureService()
-            browser = await get_browser_service()
+            site_model = state["site_model"]
+            shot_plan = state["shot_plan"]
 
-            # Track all element positions and cursor positions across shots
-            all_element_positions: dict[str, dict[str, int]] = {}
-            all_cursor_positions: list[tuple[int, int]] = []
+            if not site_model or not shot_plan:
+                raise ValueError("Site model or shot plan not available")
 
-            async with browser.new_page(cookies=job.config.cookies) as page:
-                for shot in state["shots"]:
-                    # Navigate if URL changed
-                    if page.url != shot.url:
-                        await browser.navigate(page, shot.url)
-                        await browser.wait_for_stable(page)
-
-                    # Capture shot with position tracking
-                    frames, element_positions = await capture_service.capture_shot(
-                        page=page,
-                        shot=shot,
-                        job_id=job.id,
-                    )
-
-                    # Merge positions into state
-                    all_element_positions.update(element_positions)
-
-                    # Get cursor positions from shot if available
-                    if hasattr(shot, "_cursor_positions") and shot._cursor_positions:
-                        all_cursor_positions.extend(shot._cursor_positions)
-
-            state["shots"] = state["shots"]  # Already updated in place
-            state["element_positions"] = all_element_positions
-            state["cursor_positions"] = all_cursor_positions
-
-            # Update progress
-            total_frames = sum(len(s.frames) for s in state["shots"])
-            job.update_status(VideoJobStatus.CAPTURING, progress=45)
-
-            logger.info(
-                f"Captured {total_frames} frames across {len(state['shots'])} shots, "
-                f"tracked {len(all_element_positions)} element positions"
+            executor = ShotExecutor()
+            shots, element_positions, cursor_positions = await executor.execute_all(
+                shot_plan=shot_plan,
+                site_model=site_model,
+                job_id=job.id,
+                cookies=job.config.cookies,
             )
 
+            state["shots"] = shots
+            state["element_positions"] = element_positions
+            state["cursor_positions"] = cursor_positions
+
+            # Store shot list in job
+            job.shot_list = [s.model_dump() for s in shots]
+            job.update_status(VideoJobStatus.CAPTURING, progress=50)
+
+            total_frames = sum(len(s.frames) for s in shots)
+            logger.info(f"Captured {total_frames} frames across {len(shots)} shots")
+
         except Exception as e:
-            logger.error(f"Frame capture failed: {e}")
-            state["error"] = f"Frame capture failed: {e}"
+            logger.error(f"Shot execution failed: {e}")
+            state["error"] = f"Shot execution failed: {e}"
 
         return state
 
@@ -420,10 +308,10 @@ Use the exact button and element names shown above for actions.
     async def _apply_cinematography(self, state: VideoGenerationState) -> VideoGenerationState:
         """Apply cinematography effects: zoom, highlights, cursor animation."""
         job = state["job"]
-        job.update_status(VideoJobStatus.CAPTURING, progress=48)
+        job.update_status(VideoJobStatus.CAPTURING, progress=52)
         job.current_step = "Applying visual effects..."
 
-        logger.info(f"Applying cinematography effects for job {job.id}")
+        logger.info(f"Applying cinematography for job {job.id}")
 
         try:
             from video_generator.services.cinematography import CinematographyService
@@ -435,7 +323,6 @@ Use the exact button and element names shown above for actions.
             effects_applied = 0
 
             for shot in state["shots"]:
-                # Apply zoom and highlight effects
                 if shot.effects:
                     await cinematography.apply_effects(
                         shot=shot,
@@ -443,38 +330,29 @@ Use the exact button and element names shown above for actions.
                     )
                     effects_applied += 1
 
-                # Apply cursor animation if we have positions
-                if settings.enable_cursor_animation and shot.frames:
-                    # Get cursor positions for this shot
-                    if cursor_positions:
-                        # Use first two positions for start/end
-                        start_pos = cursor_positions[0] if cursor_positions else (100, 100)
-                        end_pos = cursor_positions[-1] if len(cursor_positions) > 1 else start_pos
-                        await cinematography.add_cursor_animation(
-                            frames=shot.frames,
-                            start_pos=start_pos,
-                            end_pos=end_pos,
-                        )
+                # Apply cursor animation
+                if settings.enable_cursor_animation and shot.frames and cursor_positions:
+                    start_pos = cursor_positions[0]
+                    end_pos = cursor_positions[-1] if len(cursor_positions) > 1 else start_pos
+                    await cinematography.add_cursor_animation(
+                        frames=shot.frames,
+                        start_pos=start_pos,
+                        end_pos=end_pos,
+                    )
 
-            job.update_status(VideoJobStatus.CAPTURING, progress=52)
-
-            logger.info(
-                f"Applied cinematography effects to {effects_applied} shots, "
-                f"cursor positions: {len(cursor_positions)}"
-            )
+            job.update_status(VideoJobStatus.CAPTURING, progress=55)
+            logger.info(f"Applied cinematography to {effects_applied} shots")
 
         except Exception as e:
-            logger.error(f"Cinematography failed: {e}")
-            # Don't fail the entire workflow for cinematography errors
-            logger.warning("Continuing without some visual effects")
+            logger.warning(f"Cinematography failed: {e}, continuing without effects")
 
         return state
 
     @instrument_workflow("apply_overlays")
     async def _apply_overlays(self, state: VideoGenerationState) -> VideoGenerationState:
-        """Apply visual overlays: intro card, step labels, outro, etc."""
+        """Apply visual overlays: intro card, step labels, outro."""
         job = state["job"]
-        job.update_status(VideoJobStatus.OVERLAYING, progress=53)
+        job.update_status(VideoJobStatus.OVERLAYING, progress=56)
         job.current_step = "Adding visual overlays..."
 
         logger.info(f"Applying overlays for job {job.id}")
@@ -483,60 +361,36 @@ Use the exact button and element names shown above for actions.
             from video_generator.services.overlay_service import OverlayService
 
             overlay_service = OverlayService()
-            overlay_config = job.config.overlays
-
-            # Build VideoOverlays from job configuration
             video_overlays = self._build_video_overlays(job)
             state["video_overlays"] = video_overlays
 
-            # Check if any overlays are enabled
             has_overlays = (
                 video_overlays.intro is not None
                 or video_overlays.outro is not None
                 or video_overlays.show_step_numbers
-                or video_overlays.show_progress_bar
             )
 
             if has_overlays:
-                # Apply all overlays to shots
                 shots = await overlay_service.apply_overlays(
                     shots=state["shots"],
                     video_overlays=video_overlays,
                 )
                 state["shots"] = shots
-
-                # Count what was applied
-                overlay_count = sum([
-                    1 if video_overlays.intro else 0,
-                    1 if video_overlays.outro else 0,
-                    len([s for s in state["shots"] if s.description and s.description not in ["Introduction", "Outro"]]) if video_overlays.show_step_numbers else 0,
-                ])
-
-                logger.info(f"Applied {overlay_count} overlays to video")
+                logger.info("Applied overlays to video")
             else:
-                logger.info("No overlays enabled, skipping")
+                logger.info("No overlays enabled")
 
-            job.update_status(VideoJobStatus.OVERLAYING, progress=54)
+            job.update_status(VideoJobStatus.OVERLAYING, progress=58)
 
         except Exception as e:
-            logger.error(f"Overlay application failed: {e}")
-            # Don't fail the entire workflow for overlay errors
-            logger.warning("Continuing without some overlays")
+            logger.warning(f"Overlay failed: {e}, continuing without overlays")
 
         return state
 
     def _build_video_overlays(self, job: VideoJob) -> VideoOverlays:
-        """Build VideoOverlays configuration from job settings.
-
-        Args:
-            job: Video job with overlay configuration
-
-        Returns:
-            Configured VideoOverlays instance
-        """
+        """Build VideoOverlays configuration from job settings."""
         overlay_config = job.config.overlays
 
-        # Build default style from config or settings
         default_style = OverlayStyle(
             accent_color=overlay_config.accent_color or settings.overlay_accent_color,
             background_color=overlay_config.background_color or settings.overlay_background_color,
@@ -544,7 +398,6 @@ Use the exact button and element names shown above for actions.
             font_family=settings.overlay_font_family,
         )
 
-        # Build intro overlay
         intro = None
         if overlay_config.enable_intro and settings.enable_intro_card:
             intro = Overlay(
@@ -555,7 +408,6 @@ Use the exact button and element names shown above for actions.
                 style=default_style,
             )
 
-        # Build outro overlay
         outro = None
         if overlay_config.enable_outro and settings.enable_outro_card:
             outro = Overlay(
@@ -579,19 +431,18 @@ Use the exact button and element names shown above for actions.
     async def _generate_narration(self, state: VideoGenerationState) -> VideoGenerationState:
         """Generate narration script using AI."""
         job = state["job"]
-        job.update_status(VideoJobStatus.NARRATING, progress=55)
+        job.update_status(VideoJobStatus.NARRATING, progress=60)
         job.current_step = "Generating narration script..."
 
         logger.info(f"Generating narration for job {job.id}")
 
         try:
-            # Create narration agent
             agent = create_agent(
                 result_type=NarrationScriptResult,
                 system_prompt=NARRATION_GENERATOR_PROMPT,
+                reasoning_effort="low",  # Narration is simpler
             )
 
-            # Build prompt from shot plan
             shots_desc = "\n".join([
                 f"Shot {s.sequence}: {s.description} ({s.duration_ms / 1000:.1f}s)"
                 for s in state["shots"]
@@ -609,7 +460,6 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
 
             result = await run_with_retry(agent, prompt)
 
-            # Create narration script
             script = NarrationScript(
                 job_id=job.id,
                 voice_id=job.config.voice_id,
@@ -622,14 +472,14 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
                 )
                 script.add_segment(segment)
 
-                # Also update shot with narration text
+                # Update shot with narration text
                 for shot in state["shots"]:
                     if shot.sequence == seg_result.shot_sequence:
                         shot.narration_text = seg_result.text
 
             state["narration_script"] = script
             job.narration_script = script.model_dump()
-            job.update_status(VideoJobStatus.NARRATING, progress=65)
+            job.update_status(VideoJobStatus.NARRATING, progress=70)
 
             logger.info(f"Generated narration: {script.total_word_count} words")
 
@@ -643,7 +493,7 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
     async def _synthesize_audio(self, state: VideoGenerationState) -> VideoGenerationState:
         """Synthesize audio using TTS."""
         job = state["job"]
-        job.update_status(VideoJobStatus.SYNTHESIZING, progress=70)
+        job.update_status(VideoJobStatus.SYNTHESIZING, progress=75)
         job.current_step = "Synthesizing voiceover..."
 
         logger.info(f"Synthesizing audio for job {job.id}")
@@ -654,12 +504,11 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
             tts = TTSService()
             script = state["narration_script"]
 
-            # Synthesize all segments
             audio_path = await tts.synthesize_script(script, job.id)
 
             state["audio_path"] = audio_path
             job.audio_path = audio_path
-            job.update_status(VideoJobStatus.SYNTHESIZING, progress=80)
+            job.update_status(VideoJobStatus.SYNTHESIZING, progress=85)
 
             logger.info(f"Audio synthesized: {audio_path}")
 
@@ -673,7 +522,7 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
     async def _render_video(self, state: VideoGenerationState) -> VideoGenerationState:
         """Render final video with FFmpeg."""
         job = state["job"]
-        job.update_status(VideoJobStatus.RENDERING, progress=85)
+        job.update_status(VideoJobStatus.RENDERING, progress=88)
         job.current_step = "Rendering video..."
 
         logger.info(f"Rendering video for job {job.id}")
@@ -711,17 +560,12 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
         logger.info(f"Finalizing video for job {job.id}")
 
         try:
-            from video_generator.config import get_settings
             import shutil
             from pathlib import Path
 
-            settings = get_settings()
-
-            # Calculate duration from shots
             total_duration = sum(s.duration_ms for s in state["shots"]) / 1000
 
             if settings.use_gcs:
-                # Upload to GCS
                 from video_generator.services.gcs_storage import GCSStorageService
 
                 gcs = GCSStorageService()
@@ -730,19 +574,16 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
 
                 logger.info(f"Video uploaded to GCS: {video_url}")
             else:
-                # Save locally and return local URL
                 local_dir = Path(settings.local_video_dir)
                 local_dir.mkdir(parents=True, exist_ok=True)
 
-                # Copy video to local directory
                 video_filename = f"{job.id}.mp4"
                 local_path = local_dir / video_filename
                 shutil.copy(state["video_path"], local_path)
 
-                # Return URL that will be served by static file endpoint
                 video_url = f"http://{settings.host}:{settings.port}/videos/{video_filename}"
 
-                logger.info(f"Video saved locally: {local_path} -> {video_url}")
+                logger.info(f"Video saved locally: {local_path}")
 
             state["video_url"] = video_url
             job.complete(video_url, total_duration)
@@ -760,89 +601,9 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
         error = state.get("error", "Unknown error")
 
         logger.error(f"Workflow error for job {job.id}: {error}")
-
         job.fail(error)
 
         return state
-
-    # ==================== Helper Methods ====================
-
-    def _format_elements(self, elements: list[dict]) -> str:
-        """Format interactive elements for prompt."""
-        lines = []
-        for el in elements:
-            text = el.get("text", "")[:50]
-            tag = el.get("tag", "")
-            el_id = el.get("id", "")
-            lines.append(f"- {tag}: {text} (id={el_id})")
-        return "\n".join(lines)
-
-    async def _convert_planned_shot(
-        self,
-        planned: PlannedShot,
-        default_url: str,
-    ) -> Shot:
-        """Convert a PlannedShot to a Shot model."""
-        # Parse actions from natural language
-        actions = []
-        for action_text in planned.actions:
-            parsed = await self._parse_action(action_text)
-            if parsed:
-                actions.append(parsed)
-
-        # Build cinematography effects
-        effects = None
-        if planned.focus_element or planned.highlight_elements:
-            effects = CinematographyEffect(
-                zoom=1.5 if planned.focus_element else None,
-                zoom_target_selector=planned.focus_element,
-                highlight_selectors=planned.highlight_elements,
-            )
-
-        return Shot(
-            sequence=planned.sequence,
-            description=planned.description,
-            url=planned.url or default_url,
-            actions=actions,
-            duration_ms=int(planned.duration_seconds * 1000),
-            effects=effects,
-        )
-
-    async def _parse_action(self, action_text: str) -> ShotAction | None:
-        """Parse natural language action to ShotAction."""
-        try:
-            agent = create_agent(
-                result_type=ActionParsed,
-                system_prompt=ACTION_PARSER_PROMPT,
-            )
-
-            result = await run_with_retry(agent, action_text)
-
-            # Map to ShotActionType
-            action_type_map = {
-                "click": ShotActionType.CLICK,
-                "type": ShotActionType.TYPE,
-                "scroll": ShotActionType.SCROLL,
-                "hover": ShotActionType.HOVER,
-                "wait": ShotActionType.WAIT,
-                "navigate": ShotActionType.NAVIGATE,
-            }
-
-            action_type = action_type_map.get(result.action_type.lower())
-            if not action_type:
-                return None
-
-            return ShotAction(
-                type=action_type,
-                selector=result.selector,
-                value=result.value,
-                duration_ms=result.duration_ms,
-                description=action_text,
-            )
-
-        except Exception as e:
-            logger.warning(f"Failed to parse action '{action_text}': {e}")
-            return None
 
     # ==================== Public Interface ====================
 
@@ -857,24 +618,22 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
         """
         initial_state: VideoGenerationState = {
             "job": job,
-            "page_content": None,
-            "page_semantics": None,  # A11y-based page analysis
+            "site_model": None,
             "shot_plan": None,
             "shots": [],
-            "element_positions": {},  # Selector -> {x, y, width, height}
-            "cursor_positions": [],  # Cursor positions for animation
-            "video_overlays": None,  # Overlay configuration and state
+            "element_positions": {},
+            "cursor_positions": [],
+            "video_overlays": None,
             "narration_script": None,
             "audio_path": None,
             "video_path": None,
             "video_url": None,
             "error": None,
-            "next": "plan_shots",
+            "next": "analyze_site",
         }
 
         logger.info(f"Starting video generation workflow for job {job.id}")
 
-        # Run the workflow
         final_state = await self.graph.ainvoke(initial_state)
 
         return final_state["job"]

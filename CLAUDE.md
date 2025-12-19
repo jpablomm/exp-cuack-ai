@@ -73,20 +73,25 @@ docker-compose --profile with-redis up --build
 
 ### Video Generation Workflow (LangGraph)
 
+The workflow uses a **SiteModel architecture** that eliminates action parsing:
+
 ```
-plan_video_script (AI plans shots)
+analyze_site (Build SiteModel with element registry)
         │
         ▼
-execute_shots (Playwright captures frames)
+plan_shots (AI plans using element IDs - 1 LLM call)
         │
         ▼
-add_cinematography (zoom/highlights)
+execute_shots (Look up locators, capture frames - 0 LLM calls)
+        │
+        ▼
+apply_cinematography (zoom/highlights)
         │
         ▼
 apply_overlays (title cards, step labels, etc.)
         │
         ▼
-generate_narration (AI writes script)
+generate_narration (AI writes script - 1 LLM call)
         │
         ▼
 synthesize_audio (OpenAI TTS)
@@ -97,6 +102,32 @@ render_video (FFmpeg assembly)
         ▼
 upload_to_gcs (signed URL)
 ```
+
+### Key Optimization: Element-Based Planning
+
+The old architecture parsed each action with an LLM call (40+ calls per video).
+The new architecture uses a **SiteModel** that maps element IDs to locators:
+
+```python
+# SiteModel contains element registry
+site_model.element_registry = {
+    "btn_create_project_a1b2": SiteElement(
+        id="btn_create_project_a1b2",
+        locator="get_by_role('button', name='Create Project')",
+        ...
+    ),
+}
+
+# Shot plan references elements by ID
+shot.actions = [
+    PlannedAction(type=ActionType.CLICK, element_id="btn_create_project_a1b2"),
+]
+
+# Executor looks up locator from registry (no LLM call!)
+locator = site_model.get_locator("btn_create_project_a1b2")
+```
+
+**Result**: 2 LLM calls instead of 40+
 
 ### Project Structure
 
@@ -120,19 +151,25 @@ neatix-video/
     ├── models/
     │   ├── video_job.py        # VideoJob, VideoJobConfig
     │   ├── shot.py             # Shot, ShotAction, CapturedFrame
-    │   └── narration.py        # NarrationScript, NarrationSegment
+    │   ├── narration.py        # NarrationScript, NarrationSegment
+    │   ├── site_model.py       # SiteModel, SiteElement, ShotPlan (core!)
+    │   ├── overlay.py          # VideoOverlays, Overlay, OverlayStyle
+    │   └── agent_results.py    # NarrationScriptResult
     │
-    ├── workflows/              # (Phase 3+)
-    │   └── video_generation.py # LangGraph workflow
+    ├── workflows/
+    │   └── video_generation.py # LangGraph workflow (9 nodes)
     │
     ├── services/
-    │   ├── gcs_storage.py      # GCS upload + signed URLs
+    │   ├── site_analyzer.py    # Crawls site, builds SiteModel
+    │   ├── shot_planner.py     # Plans shots using element IDs
+    │   ├── shot_executor.py    # Executes shots with registry lookup
     │   ├── browser_service.py  # Playwright pool
     │   ├── frame_capture.py    # Screenshot service
     │   ├── cinematography.py   # Zoom, highlights, cursor
     │   ├── overlay_service.py  # Title cards, step labels, captions
     │   ├── tts_service.py      # OpenAI TTS
-    │   └── video_renderer.py   # FFmpeg assembly
+    │   ├── video_renderer.py   # FFmpeg assembly
+    │   └── gcs_storage.py      # GCS upload + signed URLs
     │
     ├── templates/              # HTML/CSS overlay templates
     │   ├── title_card.html     # Intro slide
@@ -145,10 +182,11 @@ neatix-video/
     │   └── outro_card.html     # Closing slide
     │
     ├── utils/
+    │   ├── pydantic_agent.py   # PydanticAI agent factory
     │   ├── logger.py           # Rich logging
     │   └── logfire_config.py   # Observability
     │
-    └── storage/                # (Phase 7)
+    └── storage/
         └── job_store.py        # Redis job persistence
 ```
 
@@ -196,6 +234,61 @@ neatix-video/
 ```
 
 ## Key Data Models
+
+### SiteModel (Core Architecture)
+
+Complete model of a website for video planning. Built by SiteAnalyzer.
+
+```python
+class SiteModel(BaseModel):
+    base_url: str
+    pages: list[SitePage]
+    element_registry: dict[str, SiteElement]  # ID → Element lookup
+    navigation_paths: dict[str, list[NavigationPath]]
+    total_pages: int
+    total_elements: int
+
+    def get_element(self, element_id: str) -> SiteElement | None
+    def get_locator(self, element_id: str) -> str | None
+```
+
+### SiteElement
+
+Interactive element with unique ID and ready-to-use Playwright locator.
+
+```python
+class SiteElement(BaseModel):
+    id: str                    # e.g., "btn_create_project_a1b2"
+    locator: str               # e.g., "get_by_role('button', name='Create')"
+    role: ElementRole          # button, link, textbox, etc.
+    name: str                  # Accessible name
+    is_navigation: bool        # Links to another page?
+    navigates_to: str | None   # Target URL if navigation
+```
+
+### ShotPlan
+
+Video plan using element IDs (no natural language).
+
+```python
+class ShotPlan(BaseModel):
+    shots: list[PlannedShot]
+    total_duration_ms: int
+    summary: str
+
+class PlannedShot(BaseModel):
+    sequence: int
+    page_url: str
+    description: str
+    actions: list[PlannedAction]  # Element-based actions!
+    focus_element_id: str | None
+    highlight_element_ids: list[str]
+
+class PlannedAction(BaseModel):
+    type: ActionType           # click, type, scroll, hover, wait
+    element_id: str | None     # References SiteModel registry
+    value: str | None          # For type/scroll actions
+```
 
 ### VideoJob
 

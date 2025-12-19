@@ -17,12 +17,25 @@ from video_generator.models.narration import (
     NarrationSegment,
 )
 from video_generator.models.agent_results import (
-    PlannedShot,
-    ShotPlanResult,
     NarrationSegmentResult,
     NarrationScriptResult,
-    ActionParsed,
-    PageAnalysisResult,
+)
+from video_generator.models.site_model import (
+    # Enums
+    PageType,
+    ElementRole,
+    ActionType,
+    # Element models
+    SiteElement,
+    FormField,
+    SiteForm,
+    SitePage,
+    NavigationPath,
+    SiteModel,
+    # Shot plan models
+    PlannedAction,
+    PlannedShot,
+    ShotPlan,
 )
 from video_generator.models.overlay import (
     Overlay,
@@ -48,13 +61,22 @@ __all__ = [
     # Narration
     "NarrationScript",
     "NarrationSegment",
-    # Agent Results
-    "PlannedShot",
-    "ShotPlanResult",
+    # Agent Results (narration only)
     "NarrationSegmentResult",
     "NarrationScriptResult",
-    "ActionParsed",
-    "PageAnalysisResult",
+    # Site Model
+    "PageType",
+    "ElementRole",
+    "ActionType",
+    "SiteElement",
+    "FormField",
+    "SiteForm",
+    "SitePage",
+    "NavigationPath",
+    "SiteModel",
+    "PlannedAction",
+    "PlannedShot",
+    "ShotPlan",
     # Overlay
     "Overlay",
     "OverlayType",

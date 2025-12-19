@@ -43,7 +43,8 @@ def dev():
         host=settings.host,
         port=settings.port,
         reload=True,
-        log_level="debug",
+        reload_dirs=["src"],  # Only watch src directory
+        log_level="info",  # Avoid noisy file watcher logs
     )
 
 
