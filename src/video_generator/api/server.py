@@ -1,6 +1,5 @@
 """FastAPI server for video generation service."""
 
-import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -8,7 +7,7 @@ from pathlib import Path
 
 import logfire
 import uvicorn
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -479,6 +478,181 @@ async def get_video_job_details(job_id: str):
     return {
         "job": job.model_dump(),
         "config": job.config.model_dump(),
+    }
+
+
+@app.get("/api/videos/{job_id}/shots")
+async def get_video_job_shots(job_id: str):
+    """Get shot-by-shot breakdown for debugging.
+
+    Returns each shot with:
+    - Sequence number and page URL
+    - Actions (what elements to interact with)
+    - Narration text
+    - Element details (name, role, CDP info)
+
+    Args:
+        job_id: Job identifier
+
+    Returns:
+        Shot-by-shot breakdown
+    """
+    job_store = await get_job_store()
+    job = await job_store.get(job_id)
+
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    shots_breakdown = []
+
+    # Get shot plan from debug_info
+    shot_plan_data = job.debug_info.get("shot_plan", {}) if job.debug_info else {}
+    shots_data = shot_plan_data.get("shots", [])
+
+    # Get narration script
+    narration_segments = []
+    if job.narration_script:
+        if hasattr(job.narration_script, "segments"):
+            narration_segments = job.narration_script.segments
+        elif isinstance(job.narration_script, dict):
+            narration_segments = job.narration_script.get("segments", [])
+
+    # Get site model elements for lookup
+    site_model_data = job.debug_info.get("site_model", {}) if job.debug_info else {}
+    elements_by_id = {}
+    for page in site_model_data.get("pages", []):
+        for el in page.get("elements", []):
+            elements_by_id[el["id"]] = el
+
+    # Build shot breakdown
+    for shot in shots_data:
+        # Find matching narration segment
+        narration_text = None
+        for seg in narration_segments:
+            seg_seq = seg.shot_sequence if hasattr(seg, "shot_sequence") else seg.get("shot_sequence")
+            if seg_seq == shot.get("sequence"):
+                narration_text = seg.text if hasattr(seg, "text") else seg.get("text")
+                break
+
+        # Enrich actions with element details
+        enriched_actions = []
+        for action in shot.get("actions", []):
+            element_id = action.get("element_id")
+            element_info = elements_by_id.get(element_id, {}) if element_id else {}
+
+            enriched_actions.append({
+                "type": action.get("type"),
+                "element_id": element_id,
+                "value": action.get("value"),
+                "element_name": element_info.get("name"),
+                "element_role": element_info.get("role"),
+            })
+
+        shots_breakdown.append({
+            "sequence": shot.get("sequence"),
+            "page_url": shot.get("page_url"),
+            "description": shot.get("description"),
+            "narration": narration_text,
+            "actions": enriched_actions,
+            "action_count": len(enriched_actions),
+        })
+
+    return {
+        "job_id": job.id,
+        "status": job.status.value,
+        "url": job.config.url,
+        "goal": job.config.goal,
+        "total_shots": len(shots_breakdown),
+        "shots": shots_breakdown,
+    }
+
+
+@app.get("/api/videos/{job_id}/shots/{shot_sequence}")
+async def get_video_job_shot_detail(job_id: str, shot_sequence: int):
+    """Get detailed info for a specific shot.
+
+    Returns:
+    - Full element details including locators and CDP info
+    - Page elements available on that page
+    - Execution result if available
+
+    Args:
+        job_id: Job identifier
+        shot_sequence: Shot sequence number (1-indexed)
+
+    Returns:
+        Detailed shot information
+    """
+    job_store = await get_job_store()
+    job = await job_store.get(job_id)
+
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    # Get shot plan
+    shot_plan_data = job.debug_info.get("shot_plan", {}) if job.debug_info else {}
+    shots_data = shot_plan_data.get("shots", [])
+
+    # Find the specific shot
+    shot_data = None
+    for s in shots_data:
+        if s.get("sequence") == shot_sequence:
+            shot_data = s
+            break
+
+    if shot_data is None:
+        raise HTTPException(status_code=404, detail=f"Shot {shot_sequence} not found")
+
+    # Get site model for element details
+    site_model_data = job.debug_info.get("site_model", {}) if job.debug_info else {}
+
+    # Find page elements for this shot's URL
+    page_elements = []
+    shot_url = shot_data.get("page_url", "")
+    for page in site_model_data.get("pages", []):
+        if page.get("url") == shot_url or shot_url in page.get("url", ""):
+            page_elements = page.get("elements", [])
+            break
+
+    # Get narration for this shot
+    narration_text = None
+    if job.narration_script:
+        segments = []
+        if hasattr(job.narration_script, "segments"):
+            segments = job.narration_script.segments
+        elif isinstance(job.narration_script, dict):
+            segments = job.narration_script.get("segments", [])
+
+        for seg in segments:
+            seg_seq = seg.shot_sequence if hasattr(seg, "shot_sequence") else seg.get("shot_sequence")
+            if seg_seq == shot_sequence:
+                narration_text = seg.text if hasattr(seg, "text") else seg.get("text")
+                break
+
+    # Get execution result if available
+    execution_result = None
+    if job.shot_list:
+        for executed_shot in job.shot_list:
+            seq = executed_shot.sequence if hasattr(executed_shot, "sequence") else executed_shot.get("sequence")
+            if seq == shot_sequence:
+                if hasattr(executed_shot, "model_dump"):
+                    execution_result = executed_shot.model_dump()
+                else:
+                    execution_result = executed_shot
+                break
+
+    return {
+        "job_id": job.id,
+        "shot": {
+            "sequence": shot_data.get("sequence"),
+            "page_url": shot_data.get("page_url"),
+            "description": shot_data.get("description"),
+            "actions": shot_data.get("actions", []),
+        },
+        "narration": narration_text,
+        "page_elements": page_elements,
+        "page_element_count": len(page_elements),
+        "execution_result": execution_result,
     }
 
 

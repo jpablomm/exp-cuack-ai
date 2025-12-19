@@ -408,7 +408,14 @@ class ShotExecutor:
                 if action.element_id:
                     element = site_model.get_element(action.element_id)
                     if element:
-                        element_bounds = await self._get_element_position(page, element.locator)
+                        # Priority 1: Re-find element by pattern (role/name) and get fresh bounds
+                        # This is the correct approach since backend_node_id is stale after navigation
+                        element_bounds, _ = await self._get_fresh_bounds_by_pattern(page, element)
+
+                        # Priority 2: Fall back to Playwright locator
+                        if not element_bounds:
+                            element_bounds = await self._get_element_position(page, element.locator)
+
                         if element_bounds:
                             element_positions[action.element_id] = element_bounds
 
@@ -474,9 +481,11 @@ class ShotExecutor:
         """Execute a single action and return success/failure.
 
         Execution priority:
-        1. CDP coordinates (if element has bounding_box) - no strict mode violations
-        2. CDP backend_node_id (if available) - stable element reference
-        3. Playwright locator (fallback) - may hit strict mode violations
+        1. Re-find element by pattern (role/name) → fresh CDP coordinates
+        2. Playwright locator (fallback) - may hit strict mode violations
+
+        NOTE: We don't use cached backend_node_id or bounding_box because
+        they're only valid for a single page load. After navigation, they're stale.
 
         Args:
             page: Playwright page
@@ -494,26 +503,84 @@ class ShotExecutor:
                     logger.warning(f"Element not found: {action.element_id}")
                     return False
 
-            # Priority 1: CDP with pre-computed bounding box coordinates
-            if element and element.bounding_box:
-                result = await self._execute_with_cdp_coordinates(page, action, element)
-                if result:
-                    return True
-                # Fall through to try other methods
+            # Priority 1: Re-find element by pattern and execute with fresh CDP bounds
+            if element:
+                bounds, fresh_backend_node_id = await self._get_fresh_bounds_by_pattern(page, element)
+                if bounds and fresh_backend_node_id:
+                    result = await self._execute_with_fresh_cdp(page, action, bounds, fresh_backend_node_id)
+                    if result:
+                        return True
+                    logger.debug(f"Fresh CDP execution failed for {element.id}, trying locator")
 
-            # Priority 2: CDP with backend_node_id lookup
-            if element and element.has_cdp_identity():
-                result = await self._execute_with_cdp_element(page, action, element)
-                if result:
-                    return True
-                logger.debug(f"CDP execution failed for {element.id}, trying locator fallback")
-
-            # Priority 3: Playwright locator fallback
+            # Priority 2: Playwright locator fallback
             return await self._execute_with_locator(page, action, element)
 
         except Exception as e:
             logger.warning(f"Action execution failed: {e}")
             return False
+
+    async def _execute_with_fresh_cdp(
+        self,
+        page: Page,
+        action: PlannedAction,
+        bounds: dict[str, int],
+        backend_node_id: int,
+    ) -> bool:
+        """Execute action using freshly-extracted CDP bounds and backend_node_id."""
+        cdp = CDPService(page)
+        await cdp.connect()
+
+        try:
+            x = bounds["x"] + bounds["width"] // 2
+            y = bounds["y"] + bounds["height"] // 2
+
+            if action.type == ActionType.CLICK:
+                # Scroll into view if needed
+                viewport_height = settings.playwright_viewport_height
+                if y < 0 or y > viewport_height:
+                    scroll_to = max(0, y - viewport_height // 2)
+                    await page.evaluate(f"window.scrollTo(0, {scroll_to})")
+                    await asyncio.sleep(0.2)
+                    # Get fresh bounds after scroll
+                    new_bounds = await cdp.get_element_bounds(backend_node_id)
+                    if new_bounds:
+                        y = int(new_bounds[1] + new_bounds[3] / 2)
+
+                await cdp.click_at_coordinates(x, y)
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.TYPE:
+                if action.value:
+                    await cdp.click_at_coordinates(x, y)
+                    await asyncio.sleep(0.1)
+                    await cdp.type_text(action.value)
+                    await asyncio.sleep(action.duration_ms / 1000)
+                    return True
+                return False
+
+            elif action.type == ActionType.HOVER:
+                await page.mouse.move(x, y)
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.SCROLL:
+                return await self._execute_scroll(page, action)
+
+            elif action.type == ActionType.WAIT:
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.NAVIGATE:
+                return await self._execute_navigate(page, action)
+
+            return False
+
+        except Exception as e:
+            logger.debug(f"Fresh CDP execution failed: {e}")
+            return False
+        finally:
+            await cdp.disconnect()
 
     async def _execute_with_cdp_coordinates(
         self,
@@ -802,6 +869,102 @@ class ShotExecutor:
         except Exception as e:
             logger.debug(f"Could not get position for {locator_str}: {e}")
         return None
+
+    async def _get_fresh_cdp_bounds(
+        self,
+        page: Page,
+        backend_node_id: int,
+    ) -> dict[str, int] | None:
+        """Get fresh element bounds from CDP using backend_node_id.
+
+        NOTE: backend_node_id is only valid for a single page load.
+        This will fail if the page was navigated since extraction.
+        Use _get_fresh_bounds_by_pattern for cross-navigation scenarios.
+        """
+        cdp = CDPService(page)
+        try:
+            await cdp.connect()
+            bounds = await cdp.get_element_bounds(backend_node_id)
+            if bounds:
+                x, y, w, h = bounds
+                if w > 0 and h > 0:
+                    return {
+                        "x": int(x),
+                        "y": int(y),
+                        "width": int(w),
+                        "height": int(h),
+                    }
+        except Exception as e:
+            logger.debug(f"Could not get fresh CDP bounds for backend_node_id={backend_node_id}: {e}")
+        finally:
+            await cdp.disconnect()
+        return None
+
+    async def _get_fresh_bounds_by_pattern(
+        self,
+        page: Page,
+        element: SiteElement,
+    ) -> tuple[dict[str, int] | None, int | None]:
+        """Re-find element on current page using role/name pattern and get fresh bounds.
+
+        This is the correct approach for cross-navigation scenarios where
+        backend_node_id from analysis time is stale.
+
+        Returns:
+            Tuple of (bounds_dict, fresh_backend_node_id) or (None, None)
+        """
+        cdp = CDPService(page)
+        try:
+            await cdp.connect()
+
+            # Extract current page elements
+            cdp_elements = await cdp.extract_elements_parallel()
+
+            # Find matching element by role and name
+            target_role = element.role.value.lower() if element.role else ""
+            target_name = element.name.lower() if element.name else ""
+
+            for cdp_el in cdp_elements:
+                el_role = (cdp_el.role or "").lower()
+                el_name = (cdp_el.name or "").lower()
+
+                # Match by role and name (with some flexibility)
+                if el_role == target_role and el_name == target_name:
+                    if cdp_el.bounds:
+                        x, y, w, h = cdp_el.bounds
+                        if w > 0 and h > 0:
+                            bounds = {
+                                "x": int(x),
+                                "y": int(y),
+                                "width": int(w),
+                                "height": int(h),
+                            }
+                            return bounds, cdp_el.backend_node_id
+
+            # If exact match fails, try partial name match
+            for cdp_el in cdp_elements:
+                el_role = (cdp_el.role or "").lower()
+                el_name = (cdp_el.name or "").lower()
+
+                if el_role == target_role and target_name and target_name in el_name:
+                    if cdp_el.bounds:
+                        x, y, w, h = cdp_el.bounds
+                        if w > 0 and h > 0:
+                            bounds = {
+                                "x": int(x),
+                                "y": int(y),
+                                "width": int(w),
+                                "height": int(h),
+                            }
+                            logger.debug(f"Partial match: '{element.name}' → '{cdp_el.name}'")
+                            return bounds, cdp_el.backend_node_id
+
+        except Exception as e:
+            logger.debug(f"Could not re-find element {element.id} by pattern: {e}")
+        finally:
+            await cdp.disconnect()
+
+        return None, None
 
 
 # =============================================================================
