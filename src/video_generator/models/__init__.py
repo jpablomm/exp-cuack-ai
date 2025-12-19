@@ -47,6 +47,15 @@ from video_generator.models.overlay import (
     VideoOverlays,
     VideoOverlayConfig,
 )
+from video_generator.models.brand_colors import (
+    BrandColors,
+    ExtractedColor,
+    hex_to_rgb,
+    rgb_to_hex,
+    parse_rgb_string,
+    is_interesting_color,
+    color_distance,
+)
 
 __all__ = [
     # Video Job
@@ -87,4 +96,12 @@ __all__ = [
     "ShotOverlays",
     "VideoOverlays",
     "VideoOverlayConfig",
+    # Brand Colors
+    "BrandColors",
+    "ExtractedColor",
+    "hex_to_rgb",
+    "rgb_to_hex",
+    "parse_rgb_string",
+    "is_interesting_color",
+    "color_distance",
 ]

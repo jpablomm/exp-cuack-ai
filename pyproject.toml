@@ -26,6 +26,7 @@ dependencies = [
 
     # Image Processing
     "pillow>=10.0.0",
+    "colorthief>=0.2.1",  # Brand color extraction from images
 
     # Template Rendering
     "jinja2>=3.1.0",

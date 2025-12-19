@@ -32,13 +32,19 @@ class OverlayConfig(BaseModel):
     enable_progress_bar: bool = Field(default=False, description="Show progress bar")
     enable_captions: bool = Field(default=False, description="Show captions from narration")
 
+    # Brand color extraction
+    use_site_colors: bool = Field(
+        default=True,
+        description="Auto-extract brand colors from website for overlay styling",
+    )
+
     # Custom content
     intro_title: str | None = Field(default=None, description="Custom intro title")
     intro_subtitle: str | None = Field(default=None, description="Custom intro subtitle")
     outro_title: str | None = Field(default=None, description="Custom outro title")
     outro_subtitle: str | None = Field(default=None, description="Custom outro subtitle")
 
-    # Style overrides
+    # Style overrides (take precedence over extracted brand colors)
     accent_color: str | None = Field(default=None, description="Accent color (e.g., #3B82F6)")
     background_color: str | None = Field(default=None, description="Overlay background color")
     text_color: str | None = Field(default=None, description="Text color")

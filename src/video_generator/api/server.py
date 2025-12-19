@@ -35,13 +35,19 @@ class OverlayOptions(BaseModel):
     enable_progress_bar: bool = Field(default=False, description="Show progress bar")
     enable_captions: bool = Field(default=False, description="Show captions from narration")
 
+    # Brand color extraction
+    use_site_colors: bool = Field(
+        default=True,
+        description="Auto-extract brand colors from website for overlay styling",
+    )
+
     # Custom content
     intro_title: str | None = Field(default=None, description="Custom intro title")
     intro_subtitle: str | None = Field(default=None, description="Custom intro subtitle")
     outro_title: str | None = Field(default=None, description="Custom outro title")
     outro_subtitle: str | None = Field(default=None, description="Custom outro subtitle")
 
-    # Style
+    # Style (overrides extracted brand colors when set)
     accent_color: str | None = Field(default=None, description="Accent color (e.g., #3B82F6)")
     background_color: str | None = Field(default=None, description="Overlay background color")
     text_color: str | None = Field(default=None, description="Text color")
@@ -257,6 +263,7 @@ async def generate_video(
             enable_step_labels=request.overlays.enable_step_labels,
             enable_progress_bar=request.overlays.enable_progress_bar,
             enable_captions=request.overlays.enable_captions,
+            use_site_colors=request.overlays.use_site_colors,
             intro_title=request.overlays.intro_title,
             intro_subtitle=request.overlays.intro_subtitle,
             outro_title=request.overlays.outro_title,

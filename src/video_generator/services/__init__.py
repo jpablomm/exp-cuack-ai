@@ -20,6 +20,7 @@ from video_generator.services.overlay_service import (
     OverlayService,
     get_overlay_service,
 )
+from video_generator.services.brand_color_extractor import BrandColorExtractor
 
 __all__ = [
     "GCSStorageService",
@@ -36,4 +37,5 @@ __all__ = [
     "InteractiveElement",
     "OverlayService",
     "get_overlay_service",
+    "BrandColorExtractor",
 ]

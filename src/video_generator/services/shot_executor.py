@@ -530,18 +530,44 @@ class ShotExecutor:
         """Convert locator string to Playwright Locator.
 
         Handles: get_by_role('button', name='Submit')
+        Also handles names with quotes inside by using a more robust parser.
         """
-        # Parse get_by_role pattern
-        role_match = re.match(
-            r"get_by_role\(['\"](\w+)['\"](?:,\s*name=['\"]([^'\"]+)['\"])?\)",
-            locator_str
-        )
-        if role_match:
-            role = role_match.group(1)
-            name = role_match.group(2) if role_match.lastindex >= 2 else None
-            if name:
-                return page.get_by_role(role, name=name)
-            return page.get_by_role(role)
+        if locator_str.startswith("get_by_role("):
+            try:
+                # Extract the arguments portion
+                args_start = locator_str.index("(") + 1
+                args_end = locator_str.rindex(")")
+                args_str = locator_str[args_start:args_end]
+
+                # Parse role (first argument) - find first quoted string
+                role_match = re.match(r"['\"](\w+)['\"]", args_str.strip())
+                if role_match:
+                    role = role_match.group(1)
+
+                    # Check for name argument - more robust parsing
+                    # Find "name='" or 'name="' and then find matching closing quote
+                    name_idx = args_str.find("name='")
+                    quote_char = "'"
+                    if name_idx == -1:
+                        name_idx = args_str.find('name="')
+                        quote_char = '"'
+
+                    if name_idx != -1:
+                        # Find the value after name='
+                        value_start = name_idx + 6  # len("name='")
+                        # Find matching closing quote (not escaped)
+                        value_end = len(args_str) - 1  # Should end with closing quote
+
+                        if args_str[value_end] == quote_char:
+                            name = args_str[value_start:value_end]
+                            # Handle escaped quotes
+                            name = name.replace("\\'", "'").replace('\\"', '"')
+                            return page.get_by_role(role, name=name)
+
+                    # No name argument, just role
+                    return page.get_by_role(role)
+            except Exception as e:
+                logger.warning(f"Failed to parse get_by_role locator: {e}")
 
         # Parse other patterns
         patterns = [

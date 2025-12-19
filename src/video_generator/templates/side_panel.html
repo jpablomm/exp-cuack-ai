@@ -32,6 +32,7 @@
 
             background: {{ style.background_color | default('rgba(15, 23, 42, 0.95)') }};
             padding: 60px 40px;
+            box-shadow: {% if position == 'left_panel' %}8px{% else %}-8px{% endif %} 0 32px rgba(0, 0, 0, 0.4);
 
             display: flex;
             flex-direction: column;

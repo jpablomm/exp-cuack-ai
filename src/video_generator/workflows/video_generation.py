@@ -25,6 +25,7 @@ from video_generator.models.overlay import (
     OverlayStyle,
 )
 from video_generator.models.site_model import SiteModel, ShotPlan
+from video_generator.models.brand_colors import BrandColors
 from video_generator.models.agent_results import NarrationScriptResult
 from video_generator.utils.pydantic_agent import create_agent, run_with_retry
 from video_generator.utils.logfire_config import instrument_workflow
@@ -369,7 +370,12 @@ class VideoGenerationWorkflow:
             from video_generator.services.overlay_service import OverlayService
 
             overlay_service = OverlayService()
-            video_overlays = self._build_video_overlays(job)
+
+            # Get brand colors from site model (if available)
+            site_model = state.get("site_model")
+            brand_colors = site_model.brand_colors if site_model else None
+
+            video_overlays = self._build_video_overlays(job, brand_colors=brand_colors)
             state["video_overlays"] = video_overlays
 
             has_overlays = (
@@ -395,12 +401,34 @@ class VideoGenerationWorkflow:
 
         return state
 
-    def _build_video_overlays(self, job: VideoJob) -> VideoOverlays:
-        """Build VideoOverlays configuration from job settings."""
+    def _build_video_overlays(
+        self,
+        job: VideoJob,
+        brand_colors: BrandColors | None = None,
+    ) -> VideoOverlays:
+        """Build VideoOverlays configuration from job settings.
+
+        Args:
+            job: Video job with overlay configuration
+            brand_colors: Brand colors extracted from the site (optional)
+
+        Returns:
+            VideoOverlays configuration with styling
+        """
         overlay_config = job.config.overlays
 
+        # Build accent color with priority:
+        # 1. User-specified accent_color in job config
+        # 2. Brand colors from site (if use_site_colors enabled)
+        # 3. Default from settings
+        accent_color = overlay_config.accent_color
+        if not accent_color and overlay_config.use_site_colors and brand_colors:
+            accent_color = brand_colors.get_accent_color(default=settings.overlay_accent_color)
+            if brand_colors.has_usable_colors():
+                logger.info(f"🎨 Using site brand color for overlays: {accent_color}")
+
         default_style = OverlayStyle(
-            accent_color=overlay_config.accent_color or settings.overlay_accent_color,
+            accent_color=accent_color or settings.overlay_accent_color,
             background_color=overlay_config.background_color or settings.overlay_background_color,
             text_color=overlay_config.text_color or settings.overlay_text_color,
             font_family=settings.overlay_font_family,

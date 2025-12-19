@@ -16,9 +16,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from video_generator.models.brand_colors import BrandColors
 
 
 # =============================================================================
@@ -304,6 +307,12 @@ class SiteModel(BaseModel):
     total_pages: int = Field(default=0)
     total_elements: int = Field(default=0)
     total_forms: int = Field(default=0)
+
+    # Brand colors extracted from site (for overlay styling)
+    brand_colors: BrandColors | None = Field(
+        default=None,
+        description="Brand colors extracted from the site for overlay styling",
+    )
 
     def get_element(self, element_id: str) -> SiteElement | None:
         """Get element by ID from registry (O(1) lookup)."""

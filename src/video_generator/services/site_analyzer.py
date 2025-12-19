@@ -35,6 +35,7 @@ from video_generator.models.site_model import (
     SitePage,
 )
 from video_generator.services.browser_service import BrowserService, get_browser_service
+from video_generator.services.brand_color_extractor import BrandColorExtractor
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -110,12 +111,15 @@ class SiteAnalyzer:
         browser_service: BrowserService | None = None,
         max_pages: int = 10,
         max_depth: int = 3,
+        extract_brand_colors: bool = True,
     ):
         self._browser_service = browser_service
         self.max_pages = max_pages
         self.max_depth = max_depth
+        self.extract_brand_colors = extract_brand_colors
         self._visited_urls: set[str] = set()
         self._element_counter: int = 0
+        self._color_extractor = BrandColorExtractor()
 
     @property
     async def browser_service(self) -> BrowserService:
@@ -155,6 +159,30 @@ class SiteAnalyzer:
                 goal=goal,
                 depth=0,
             )
+
+            # Extract brand colors from the first page (still on it or navigate back)
+            if self.extract_brand_colors:
+                try:
+                    # Navigate to starting page if we moved away
+                    current_url = page.url
+                    if current_url != url:
+                        await browser.navigate(page, url)
+                        await browser.wait_for_stable(page)
+
+                    # Take screenshot for image analysis fallback
+                    screenshot = await page.screenshot()
+
+                    # Extract brand colors
+                    brand_colors = await self._color_extractor.extract(page, screenshot)
+                    site_model.brand_colors = brand_colors
+
+                    if brand_colors.has_usable_colors():
+                        logger.info(
+                            f"🎨 Brand colors: primary={brand_colors.primary.hex if brand_colors.primary else 'none'}, "
+                            f"confidence={brand_colors.extraction_confidence:.0%}"
+                        )
+                except Exception as e:
+                    logger.warning(f"⚠️ Brand color extraction failed: {e}")
 
         # Build the element registry
         site_model.build_registry()
