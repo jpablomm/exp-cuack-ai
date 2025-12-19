@@ -13,6 +13,7 @@ class VideoJobStatus(str, Enum):
     PENDING = "pending"
     PLANNING = "planning"
     CAPTURING = "capturing"
+    OVERLAYING = "overlaying"  # Applying text overlays, titles, etc.
     NARRATING = "narrating"
     SYNTHESIZING = "synthesizing"
     RENDERING = "rendering"
@@ -20,6 +21,27 @@ class VideoJobStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class OverlayConfig(BaseModel):
+    """Configuration for video overlays."""
+
+    enable_intro: bool = Field(default=True, description="Show intro title card")
+    enable_outro: bool = Field(default=True, description="Show outro card")
+    enable_step_labels: bool = Field(default=True, description="Show step number labels")
+    enable_progress_bar: bool = Field(default=False, description="Show progress bar")
+    enable_captions: bool = Field(default=False, description="Show captions from narration")
+
+    # Custom content
+    intro_title: str | None = Field(default=None, description="Custom intro title")
+    intro_subtitle: str | None = Field(default=None, description="Custom intro subtitle")
+    outro_title: str | None = Field(default=None, description="Custom outro title")
+    outro_subtitle: str | None = Field(default=None, description="Custom outro subtitle")
+
+    # Style overrides
+    accent_color: str | None = Field(default=None, description="Accent color (e.g., #3B82F6)")
+    background_color: str | None = Field(default=None, description="Overlay background color")
+    text_color: str | None = Field(default=None, description="Text color")
 
 
 class VideoJobConfig(BaseModel):
@@ -34,6 +56,12 @@ class VideoJobConfig(BaseModel):
     )
     max_shots: int = Field(default=20, description="Maximum number of shots")
     max_duration_seconds: int = Field(default=300, description="Maximum video duration (5 min)")
+
+    # Overlay configuration
+    overlays: OverlayConfig = Field(
+        default_factory=OverlayConfig,
+        description="Overlay configuration (intro, outro, step labels, etc.)"
+    )
 
 
 class VideoJob(BaseModel):

@@ -21,6 +21,8 @@ wheels/
 *.egg
 MANIFEST
 
+videos/
+
 # Virtual environments
 venv/
 env/

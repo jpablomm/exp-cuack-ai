@@ -1,13 +1,18 @@
-"""Frame capture service for recording browser actions."""
+"""Frame capture service for recording browser actions.
+
+Captures frames while executing user interactions, tracking element positions
+for cinematography effects (zoom, highlight, cursor animation).
+"""
 
 import asyncio
 import logging
+import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from playwright.async_api import Page
+from playwright.async_api import Page, Locator
 
 from video_generator.config import get_settings
 from video_generator.models.shot import (
@@ -20,6 +25,10 @@ from video_generator.services.browser_service import BrowserService, get_browser
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+
+# Type for tracking element positions for cinematography
+ElementPositions = dict[str, dict[str, int]]  # selector -> {x, y, width, height}
 
 
 class FrameCaptureService:
@@ -56,10 +65,11 @@ class FrameCaptureService:
         page: Page,
         shot: Shot,
         job_id: str,
-    ) -> list[CapturedFrame]:
+    ) -> tuple[list[CapturedFrame], ElementPositions]:
         """Capture frames for a single shot.
 
         Executes actions while capturing frames at the specified FPS.
+        Also tracks element positions for cinematography effects.
 
         Args:
             page: Playwright page
@@ -67,9 +77,11 @@ class FrameCaptureService:
             job_id: Job ID for organizing frames
 
         Returns:
-            List of captured frames
+            Tuple of (captured frames, element positions for cinematography)
         """
         frames: list[CapturedFrame] = []
+        element_positions: ElementPositions = {}
+        cursor_positions: list[tuple[int, int]] = []  # Track cursor for animation
         shot.capture_started_at = datetime.utcnow()
 
         # Create shot directory
@@ -97,22 +109,32 @@ class FrameCaptureService:
                 )
             )
 
-            # Execute actions concurrently with capture
+            # Execute actions concurrently with capture - now tracks positions
             action_task = asyncio.create_task(
-                self._execute_actions(page, shot.actions)
+                self._execute_actions_with_tracking(
+                    page, shot.actions, element_positions, cursor_positions
+                )
             )
 
             # Wait for both to complete
             await asyncio.gather(capture_task, action_task)
 
             shot.mark_captured(frames)
-            logger.info(f"Shot {shot.sequence} captured: {len(frames)} frames")
+
+            # Store cursor positions for later animation
+            if cursor_positions:
+                shot._cursor_positions = cursor_positions  # Store for cinematography
+
+            logger.info(
+                f"Shot {shot.sequence} captured: {len(frames)} frames, "
+                f"{len(element_positions)} element positions tracked"
+            )
 
         except Exception as e:
             logger.error(f"Error capturing shot {shot.sequence}: {e}")
             shot.mark_failed(str(e))
 
-        return frames
+        return frames, element_positions
 
     async def _capture_frames(
         self,
@@ -161,12 +183,115 @@ class FrameCaptureService:
             except Exception as e:
                 logger.warning(f"Failed to capture frame {frame_num}: {e}")
 
+    async def _execute_actions_with_tracking(
+        self,
+        page: Page,
+        actions: list[ShotAction],
+        element_positions: ElementPositions,
+        cursor_positions: list[tuple[int, int]],
+    ) -> None:
+        """Execute shot actions while tracking element positions for cinematography.
+
+        Args:
+            page: Playwright page
+            actions: List of actions to execute
+            element_positions: Dict to populate with element bounding boxes
+            cursor_positions: List to populate with cursor positions
+        """
+        for action in actions:
+            try:
+                # Track element position before action for cinematography
+                if action.selector:
+                    position = await self._get_element_position(page, action.selector)
+                    if position:
+                        element_positions[action.selector] = position
+                        # Track center point for cursor animation
+                        center_x = position["x"] + position["width"] // 2
+                        center_y = position["y"] + position["height"] // 2
+                        cursor_positions.append((center_x, center_y))
+
+                await self._execute_action(page, action)
+
+            except Exception as e:
+                logger.warning(f"Action failed ({action.type}): {e}")
+
+    async def _get_element_position(
+        self,
+        page: Page,
+        selector: str,
+    ) -> dict[str, int] | None:
+        """Get element bounding box for cinematography effects.
+
+        Supports both CSS selectors and Playwright locator methods.
+
+        Args:
+            page: Playwright page
+            selector: CSS selector or Playwright locator string
+
+        Returns:
+            Dict with x, y, width, height or None if not found
+        """
+        try:
+            locator = self._resolve_selector(page, selector)
+            box = await locator.bounding_box(timeout=3000)
+            if box:
+                return {
+                    "x": int(box["x"]),
+                    "y": int(box["y"]),
+                    "width": int(box["width"]),
+                    "height": int(box["height"]),
+                }
+        except Exception as e:
+            logger.debug(f"Could not get position for {selector}: {e}")
+        return None
+
+    def _resolve_selector(self, page: Page, selector: str) -> Locator:
+        """Convert selector string to Playwright Locator.
+
+        Supports:
+        - CSS selectors: "#id", ".class", "div.container"
+        - Playwright locators: "get_by_role('button', name='Submit')"
+
+        Args:
+            page: Playwright page
+            selector: Selector string
+
+        Returns:
+            Playwright Locator
+        """
+        # Check for Playwright locator method syntax
+        locator_patterns = [
+            (r"get_by_role\(['\"](\w+)['\"](?:,\s*name=['\"]([^'\"]+)['\"])?\)", self._get_by_role),
+            (r"get_by_text\(['\"]([^'\"]+)['\"]\)", lambda p, m: p.get_by_text(m.group(1))),
+            (r"get_by_label\(['\"]([^'\"]+)['\"]\)", lambda p, m: p.get_by_label(m.group(1))),
+            (r"get_by_placeholder\(['\"]([^'\"]+)['\"]\)", lambda p, m: p.get_by_placeholder(m.group(1))),
+            (r"get_by_title\(['\"]([^'\"]+)['\"]\)", lambda p, m: p.get_by_title(m.group(1))),
+            (r"get_by_alt_text\(['\"]([^'\"]+)['\"]\)", lambda p, m: p.get_by_alt_text(m.group(1))),
+            (r"get_by_test_id\(['\"]([^'\"]+)['\"]\)", lambda p, m: p.get_by_test_id(m.group(1))),
+        ]
+
+        for pattern, handler in locator_patterns:
+            match = re.match(pattern, selector)
+            if match:
+                return handler(page, match)
+
+        # Default to CSS selector
+        return page.locator(selector)
+
+    def _get_by_role(self, page: Page, match: re.Match) -> Locator:
+        """Handle get_by_role with optional name parameter."""
+        role = match.group(1)
+        name = match.group(2) if match.lastindex >= 2 else None
+        if name:
+            return page.get_by_role(role, name=name)
+        return page.get_by_role(role)
+
     async def _execute_actions(
         self,
         page: Page,
         actions: list[ShotAction],
     ) -> None:
-        """Execute shot actions on the page.
+        """Execute shot actions on the page (legacy method without tracking).
 
         Args:
             page: Playwright page
@@ -185,6 +310,8 @@ class FrameCaptureService:
     ) -> None:
         """Execute a single action.
 
+        Supports both CSS selectors and Playwright locators (get_by_role, etc).
+
         Args:
             page: Playwright page
             action: Action to execute
@@ -193,25 +320,37 @@ class FrameCaptureService:
 
         if action.type == ShotActionType.CLICK:
             if action.selector:
-                await page.click(action.selector)
+                locator = self._resolve_selector(page, action.selector)
+                await locator.click(timeout=10000)
                 await asyncio.sleep(action.duration_ms / 1000)
 
         elif action.type == ShotActionType.TYPE:
             if action.selector and action.value:
-                await page.fill(action.selector, "")  # Clear first
+                locator = self._resolve_selector(page, action.selector)
+                await locator.fill("")  # Clear first
                 # Type with delay for visual effect
-                for char in action.value:
-                    await page.type(action.selector, char, delay=50)
+                await locator.press_sequentially(action.value, delay=50)
                 await asyncio.sleep(action.duration_ms / 1000)
 
         elif action.type == ShotActionType.SCROLL:
-            scroll_amount = int(action.value) if action.value else 300
+            # Parse scroll direction and amount
+            scroll_value = action.value or "300"
+            if scroll_value.lower() == "down":
+                scroll_amount = 400
+            elif scroll_value.lower() == "up":
+                scroll_amount = -400
+            else:
+                try:
+                    scroll_amount = int(scroll_value)
+                except ValueError:
+                    scroll_amount = 300
             await page.evaluate(f"window.scrollBy(0, {scroll_amount})")
             await asyncio.sleep(action.duration_ms / 1000)
 
         elif action.type == ShotActionType.HOVER:
             if action.selector:
-                await page.hover(action.selector)
+                locator = self._resolve_selector(page, action.selector)
+                await locator.hover(timeout=10000)
                 await asyncio.sleep(action.duration_ms / 1000)
 
         elif action.type == ShotActionType.WAIT:

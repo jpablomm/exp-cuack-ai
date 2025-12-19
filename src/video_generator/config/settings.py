@@ -20,8 +20,20 @@ class Settings(BaseSettings):
 
     # AI Configuration
     openai_api_key: str = Field(..., description="OpenAI API key")
-    default_llm_model: str = Field("gpt-4o", description="Default LLM model for planning/narration")
+    default_llm_model: str = Field("gpt-5", description="Default LLM model (gpt-5, gpt-5-mini, gpt-4o)")
     max_tokens: int = Field(4000, description="Max tokens per LLM call")
+
+    # GPT-5 Reasoning Configuration
+    gpt5_reasoning_effort: Literal["minimal", "low", "medium", "high"] = Field(
+        "medium", description="Reasoning effort for GPT-5 (minimal=fastest, low, medium, high=thorough)"
+    )
+    gpt5_text_verbosity: Literal["low", "medium", "high"] = Field(
+        "low", description="Output verbosity for GPT-5 (low=concise, medium, high=detailed)"
+    )
+    gpt5_reasoning_summary: Literal["none", "concise", "detailed"] = Field(
+        "none", description="GPT-5 reasoning summary (none/concise/detailed)"
+    )
+    gpt5_max_completion_tokens: int = Field(16000, description="Max completion tokens for GPT-5")
 
     # TTS Configuration
     tts_provider: Literal["openai"] = Field("openai", description="TTS provider")

@@ -11,6 +11,14 @@ from video_generator.config import get_settings
 from video_generator.models.video_job import VideoJob, VideoJobStatus, VideoJobConfig
 from video_generator.models.shot import Shot, ShotAction, ShotActionType, CinematographyEffect
 from video_generator.models.narration import NarrationScript, NarrationSegment
+from video_generator.models.overlay import (
+    VideoOverlays,
+    VideoOverlayConfig,
+    Overlay,
+    OverlayType,
+    OverlayPosition,
+    OverlayStyle,
+)
 from video_generator.models.agent_results import (
     ShotPlanResult,
     PlannedShot,
@@ -35,6 +43,9 @@ class VideoGenerationState(TypedDict):
     page_semantics: dict[str, Any] | None  # A11y-based page analysis
     shot_plan: ShotPlanResult | None
     shots: list[Shot]
+    element_positions: dict[str, dict[str, int]]  # Selector -> {x, y, width, height}
+    cursor_positions: list[tuple[int, int]]  # Cursor positions for animation
+    video_overlays: VideoOverlays | None  # Overlay configuration and state
     narration_script: NarrationScript | None
     audio_path: str | None
     video_path: str | None
@@ -46,31 +57,52 @@ class VideoGenerationState(TypedDict):
 # ==================== System Prompts ====================
 
 
-SHOT_PLANNER_PROMPT = """You are a professional video producer specializing in product demo videos.
+SHOT_PLANNER_PROMPT = """You are a professional video producer creating engaging product demo videos.
 
-Given a URL, goal description, and semantic page analysis, plan a sequence of shots that effectively demonstrates the product feature.
+Given a URL, goal, and semantic page analysis, plan a sequence of INTERACTIVE shots that demonstrate the product.
 
-You will receive structured page information from the accessibility tree including:
+**CRITICAL: Make videos visually engaging with REAL interactions:**
+- SCROLL to reveal content below the fold
+- HOVER over menus and interactive elements
+- CLICK buttons, links, and form elements
+- TYPE in form fields with example content
+- ZOOM into important UI elements (specify focus_element)
+- HIGHLIGHT key areas (specify highlight_elements)
+
+**Semantic Page Data:**
+You'll receive accessibility tree data with:
 - Page type (product, dashboard, form, etc.)
-- Available buttons with their accessible names
-- Links, input fields, and other interactive elements
-- Page structure (navigation, main content, forms)
+- Buttons with their accessible names
+- Links, inputs, and other interactive elements
 
-Guidelines:
-- Keep videos concise (5-15 shots typically)
-- Each shot should have a clear purpose
-- Use the exact button/element names from the semantic analysis
-- Prefer get_by_role() selectors (e.g., "button named 'Submit'")
-- Include navigation between pages when needed
-- Consider the viewer's perspective - what would they want to see?
-- Start with an overview, then dive into specifics
-- End with a clear conclusion
+**Shot Structure:**
+Each shot MUST have 1-3 actions. Never have a shot with 0 actions.
 
-For actions, use accessible names from the page analysis:
-- "click on the button 'Create Project'" (matches get_by_role('button', name='Create Project'))
-- "type 'Demo' in the textbox 'Project name'"
-- "scroll down to see more content"
-- "click the link 'Settings'"
+Good shot examples:
+1. "Overview the page" -> [scroll down 300px, pause]
+2. "Focus on navigation" -> [hover menu, click Settings link]
+3. "Fill the form" -> [click textbox, type 'demo@example.com']
+4. "Submit the form" -> [click Submit button, wait for response]
+
+Bad shot (avoid):
+- "Look at the page" with no actions (boring, static)
+
+**Element References:**
+Use accessible names from the analysis:
+- "click on the button 'Create Project'" -> get_by_role('button', name='Create Project')
+- "type in the textbox 'Email'" -> get_by_role('textbox', name='Email')
+- "hover over the link 'Settings'" -> get_by_role('link', name='Settings')
+
+**Video Flow:**
+1. OVERVIEW: Scroll/pan to show the full page
+2. INTERACTION: Demonstrate the main feature with clicks/typing
+3. RESULT: Show what happens after the action
+4. CONCLUSION: Final state or next steps
+
+**Cinematography:**
+- Use focus_element for zoom effects on important UI
+- Use highlight_elements to draw attention to key areas
+- Keep shot durations 2-5 seconds (longer for typing)
 """
 
 NARRATION_GENERATOR_PROMPT = """You are a professional voiceover scriptwriter for product demo videos.
@@ -130,6 +162,8 @@ class VideoGenerationWorkflow:
         # Add nodes
         workflow.add_node("plan_shots", self._plan_shots)
         workflow.add_node("capture_frames", self._capture_frames)
+        workflow.add_node("apply_cinematography", self._apply_cinematography)
+        workflow.add_node("apply_overlays", self._apply_overlays)
         workflow.add_node("generate_narration", self._generate_narration)
         workflow.add_node("synthesize_audio", self._synthesize_audio)
         workflow.add_node("render_video", self._render_video)
@@ -152,6 +186,24 @@ class VideoGenerationWorkflow:
         workflow.add_conditional_edges(
             "capture_frames",
             self._route_after_capture,
+            {
+                "cinematography": "apply_cinematography",
+                "error": "handle_error",
+            },
+        )
+
+        workflow.add_conditional_edges(
+            "apply_cinematography",
+            self._route_after_cinematography,
+            {
+                "overlays": "apply_overlays",
+                "error": "handle_error",
+            },
+        )
+
+        workflow.add_conditional_edges(
+            "apply_overlays",
+            self._route_after_overlays,
             {
                 "narration": "generate_narration",
                 "error": "handle_error",
@@ -196,6 +248,12 @@ class VideoGenerationWorkflow:
         return "error" if state.get("error") else "capture"
 
     def _route_after_capture(self, state: VideoGenerationState) -> str:
+        return "error" if state.get("error") else "cinematography"
+
+    def _route_after_cinematography(self, state: VideoGenerationState) -> str:
+        return "error" if state.get("error") else "overlays"
+
+    def _route_after_overlays(self, state: VideoGenerationState) -> str:
         return "error" if state.get("error") else "narration"
 
     def _route_after_narration(self, state: VideoGenerationState) -> str:
@@ -300,7 +358,7 @@ Use the exact button and element names shown above for actions.
 
     @instrument_workflow("capture_frames")
     async def _capture_frames(self, state: VideoGenerationState) -> VideoGenerationState:
-        """Capture frames for all shots."""
+        """Capture frames for all shots while tracking element positions."""
         job = state["job"]
         job.update_status(VideoJobStatus.CAPTURING, progress=20)
         job.current_step = "Capturing video frames..."
@@ -309,29 +367,213 @@ Use the exact button and element names shown above for actions.
 
         try:
             from video_generator.services.frame_capture import FrameCaptureService
+            from video_generator.services.browser_service import get_browser_service
 
             capture_service = FrameCaptureService()
+            browser = await get_browser_service()
 
-            # Capture all shots
-            shots = await capture_service.capture_all_shots(
-                shots=state["shots"],
-                job_id=job.id,
-                cookies=job.config.cookies,
-            )
+            # Track all element positions and cursor positions across shots
+            all_element_positions: dict[str, dict[str, int]] = {}
+            all_cursor_positions: list[tuple[int, int]] = []
 
-            state["shots"] = shots
+            async with browser.new_page(cookies=job.config.cookies) as page:
+                for shot in state["shots"]:
+                    # Navigate if URL changed
+                    if page.url != shot.url:
+                        await browser.navigate(page, shot.url)
+                        await browser.wait_for_stable(page)
+
+                    # Capture shot with position tracking
+                    frames, element_positions = await capture_service.capture_shot(
+                        page=page,
+                        shot=shot,
+                        job_id=job.id,
+                    )
+
+                    # Merge positions into state
+                    all_element_positions.update(element_positions)
+
+                    # Get cursor positions from shot if available
+                    if hasattr(shot, "_cursor_positions") and shot._cursor_positions:
+                        all_cursor_positions.extend(shot._cursor_positions)
+
+            state["shots"] = state["shots"]  # Already updated in place
+            state["element_positions"] = all_element_positions
+            state["cursor_positions"] = all_cursor_positions
 
             # Update progress
-            total_frames = sum(len(s.frames) for s in shots)
-            job.update_status(VideoJobStatus.CAPTURING, progress=50)
+            total_frames = sum(len(s.frames) for s in state["shots"])
+            job.update_status(VideoJobStatus.CAPTURING, progress=45)
 
-            logger.info(f"Captured {total_frames} frames across {len(shots)} shots")
+            logger.info(
+                f"Captured {total_frames} frames across {len(state['shots'])} shots, "
+                f"tracked {len(all_element_positions)} element positions"
+            )
 
         except Exception as e:
             logger.error(f"Frame capture failed: {e}")
             state["error"] = f"Frame capture failed: {e}"
 
         return state
+
+    @instrument_workflow("apply_cinematography")
+    async def _apply_cinematography(self, state: VideoGenerationState) -> VideoGenerationState:
+        """Apply cinematography effects: zoom, highlights, cursor animation."""
+        job = state["job"]
+        job.update_status(VideoJobStatus.CAPTURING, progress=48)
+        job.current_step = "Applying visual effects..."
+
+        logger.info(f"Applying cinematography effects for job {job.id}")
+
+        try:
+            from video_generator.services.cinematography import CinematographyService
+
+            cinematography = CinematographyService()
+            element_positions = state.get("element_positions", {})
+            cursor_positions = state.get("cursor_positions", [])
+
+            effects_applied = 0
+
+            for shot in state["shots"]:
+                # Apply zoom and highlight effects
+                if shot.effects:
+                    await cinematography.apply_effects(
+                        shot=shot,
+                        element_positions=element_positions,
+                    )
+                    effects_applied += 1
+
+                # Apply cursor animation if we have positions
+                if settings.enable_cursor_animation and shot.frames:
+                    # Get cursor positions for this shot
+                    if cursor_positions:
+                        # Use first two positions for start/end
+                        start_pos = cursor_positions[0] if cursor_positions else (100, 100)
+                        end_pos = cursor_positions[-1] if len(cursor_positions) > 1 else start_pos
+                        await cinematography.add_cursor_animation(
+                            frames=shot.frames,
+                            start_pos=start_pos,
+                            end_pos=end_pos,
+                        )
+
+            job.update_status(VideoJobStatus.CAPTURING, progress=52)
+
+            logger.info(
+                f"Applied cinematography effects to {effects_applied} shots, "
+                f"cursor positions: {len(cursor_positions)}"
+            )
+
+        except Exception as e:
+            logger.error(f"Cinematography failed: {e}")
+            # Don't fail the entire workflow for cinematography errors
+            logger.warning("Continuing without some visual effects")
+
+        return state
+
+    @instrument_workflow("apply_overlays")
+    async def _apply_overlays(self, state: VideoGenerationState) -> VideoGenerationState:
+        """Apply visual overlays: intro card, step labels, outro, etc."""
+        job = state["job"]
+        job.update_status(VideoJobStatus.OVERLAYING, progress=53)
+        job.current_step = "Adding visual overlays..."
+
+        logger.info(f"Applying overlays for job {job.id}")
+
+        try:
+            from video_generator.services.overlay_service import OverlayService
+
+            overlay_service = OverlayService()
+            overlay_config = job.config.overlays
+
+            # Build VideoOverlays from job configuration
+            video_overlays = self._build_video_overlays(job)
+            state["video_overlays"] = video_overlays
+
+            # Check if any overlays are enabled
+            has_overlays = (
+                video_overlays.intro is not None
+                or video_overlays.outro is not None
+                or video_overlays.show_step_numbers
+                or video_overlays.show_progress_bar
+            )
+
+            if has_overlays:
+                # Apply all overlays to shots
+                shots = await overlay_service.apply_overlays(
+                    shots=state["shots"],
+                    video_overlays=video_overlays,
+                )
+                state["shots"] = shots
+
+                # Count what was applied
+                overlay_count = sum([
+                    1 if video_overlays.intro else 0,
+                    1 if video_overlays.outro else 0,
+                    len([s for s in state["shots"] if s.description and s.description not in ["Introduction", "Outro"]]) if video_overlays.show_step_numbers else 0,
+                ])
+
+                logger.info(f"Applied {overlay_count} overlays to video")
+            else:
+                logger.info("No overlays enabled, skipping")
+
+            job.update_status(VideoJobStatus.OVERLAYING, progress=54)
+
+        except Exception as e:
+            logger.error(f"Overlay application failed: {e}")
+            # Don't fail the entire workflow for overlay errors
+            logger.warning("Continuing without some overlays")
+
+        return state
+
+    def _build_video_overlays(self, job: VideoJob) -> VideoOverlays:
+        """Build VideoOverlays configuration from job settings.
+
+        Args:
+            job: Video job with overlay configuration
+
+        Returns:
+            Configured VideoOverlays instance
+        """
+        overlay_config = job.config.overlays
+
+        # Build default style from config or settings
+        default_style = OverlayStyle(
+            accent_color=overlay_config.accent_color or settings.overlay_accent_color,
+            background_color=overlay_config.background_color or settings.overlay_background_color,
+            text_color=overlay_config.text_color or settings.overlay_text_color,
+            font_family=settings.overlay_font_family,
+        )
+
+        # Build intro overlay
+        intro = None
+        if overlay_config.enable_intro and settings.enable_intro_card:
+            intro = Overlay(
+                type=OverlayType.TITLE_CARD,
+                position=OverlayPosition.FULL_SCREEN,
+                title=overlay_config.intro_title or f"Demo: {job.config.goal}",
+                subtitle=overlay_config.intro_subtitle or job.config.url,
+                style=default_style,
+            )
+
+        # Build outro overlay
+        outro = None
+        if overlay_config.enable_outro and settings.enable_outro_card:
+            outro = Overlay(
+                type=OverlayType.OUTRO_CARD,
+                position=OverlayPosition.FULL_SCREEN,
+                title=overlay_config.outro_title or "Thanks for watching!",
+                subtitle=overlay_config.outro_subtitle or "Generated with Neatix Video",
+                style=default_style,
+            )
+
+        return VideoOverlays(
+            job_id=job.id,
+            intro=intro,
+            outro=outro,
+            show_step_numbers=overlay_config.enable_step_labels and settings.enable_step_labels,
+            show_progress_bar=overlay_config.enable_progress_bar and settings.enable_progress_bar,
+            default_style=default_style,
+        )
 
     @instrument_workflow("generate_narration")
     async def _generate_narration(self, state: VideoGenerationState) -> VideoGenerationState:
@@ -619,6 +861,9 @@ Write natural, engaging narration for each shot. Keep each segment concise (15-3
             "page_semantics": None,  # A11y-based page analysis
             "shot_plan": None,
             "shots": [],
+            "element_positions": {},  # Selector -> {x, y, width, height}
+            "cursor_positions": [],  # Cursor positions for animation
+            "video_overlays": None,  # Overlay configuration and state
             "narration_script": None,
             "audio_path": None,
             "video_path": None,

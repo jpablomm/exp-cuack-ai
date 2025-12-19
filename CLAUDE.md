@@ -83,6 +83,9 @@ execute_shots (Playwright captures frames)
 add_cinematography (zoom/highlights)
         │
         ▼
+apply_overlays (title cards, step labels, etc.)
+        │
+        ▼
 generate_narration (AI writes script)
         │
         ▼
@@ -124,11 +127,22 @@ neatix-video/
     │
     ├── services/
     │   ├── gcs_storage.py      # GCS upload + signed URLs
-    │   ├── browser_service.py  # (Phase 2) Playwright pool
-    │   ├── frame_capture.py    # (Phase 2) Screenshot service
-    │   ├── narration_service.py# (Phase 4) AI narration
-    │   ├── tts_service.py      # (Phase 4) OpenAI TTS
-    │   └── video_renderer.py   # (Phase 5) FFmpeg assembly
+    │   ├── browser_service.py  # Playwright pool
+    │   ├── frame_capture.py    # Screenshot service
+    │   ├── cinematography.py   # Zoom, highlights, cursor
+    │   ├── overlay_service.py  # Title cards, step labels, captions
+    │   ├── tts_service.py      # OpenAI TTS
+    │   └── video_renderer.py   # FFmpeg assembly
+    │
+    ├── templates/              # HTML/CSS overlay templates
+    │   ├── title_card.html     # Intro slide
+    │   ├── step_label.html     # Step number badge
+    │   ├── lower_third.html    # Info bar
+    │   ├── side_panel.html     # Split-screen panel
+    │   ├── caption.html        # Subtitles
+    │   ├── callout.html        # Arrow + label
+    │   ├── progress_bar.html   # Video progress
+    │   └── outro_card.html     # Closing slide
     │
     ├── utils/
     │   ├── logger.py           # Rich logging
@@ -156,7 +170,16 @@ neatix-video/
   "goal": "Show how to create a new project",
   "voice_id": "alloy",
   "resolution": "1080p",
-  "cookies": [{"name": "session", "value": "..."}]
+  "cookies": [{"name": "session", "value": "..."}],
+  "overlays": {
+    "enable_intro": true,
+    "enable_outro": true,
+    "enable_step_labels": true,
+    "enable_progress_bar": false,
+    "intro_title": "Custom Title",
+    "intro_subtitle": "Custom Subtitle",
+    "accent_color": "#10B981"
+  }
 }
 ```
 

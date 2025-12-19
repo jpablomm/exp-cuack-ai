@@ -21,11 +21,11 @@ class PlannedShot(BaseModel):
     )
     focus_element: str | None = Field(
         default=None,
-        description="CSS selector of element to zoom in on"
+        description="Element selector to zoom in on (e.g., get_by_role('button', name='Submit') or CSS selector)"
     )
     highlight_elements: list[str] = Field(
         default_factory=list,
-        description="CSS selectors of elements to highlight"
+        description="Element selectors to highlight (e.g., get_by_role('button', name='Save'))"
     )
 
 
@@ -78,15 +78,15 @@ class ActionParsed(BaseModel):
     )
     selector: str | None = Field(
         default=None,
-        description="CSS selector for target element"
+        description="Element selector: prefer get_by_role('button', name='Submit') format, fallback to CSS"
     )
     value: str | None = Field(
         default=None,
-        description="Value for type action or scroll amount"
+        description="Value for type action or scroll amount (e.g., 'down', '500')"
     )
     duration_ms: int = Field(
         default=500,
-        description="Action duration in milliseconds"
+        description="Action duration in milliseconds (1000+ for typing, 500 for clicks)"
     )
 
 

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from video_generator.config import get_settings
 from video_generator.models import VideoJob, VideoJobConfig, VideoJobStatus
+from video_generator.models.video_job import OverlayConfig
 from video_generator.storage import get_job_store, shutdown_job_store
 from video_generator.utils.logfire_config import configure_logfire
 
@@ -23,6 +24,27 @@ settings = get_settings()
 
 
 # ==================== Request/Response Models ====================
+
+
+class OverlayOptions(BaseModel):
+    """Request model for overlay configuration."""
+
+    enable_intro: bool = Field(default=True, description="Show intro title card")
+    enable_outro: bool = Field(default=True, description="Show outro card")
+    enable_step_labels: bool = Field(default=True, description="Show step number labels")
+    enable_progress_bar: bool = Field(default=False, description="Show progress bar")
+    enable_captions: bool = Field(default=False, description="Show captions from narration")
+
+    # Custom content
+    intro_title: str | None = Field(default=None, description="Custom intro title")
+    intro_subtitle: str | None = Field(default=None, description="Custom intro subtitle")
+    outro_title: str | None = Field(default=None, description="Custom outro title")
+    outro_subtitle: str | None = Field(default=None, description="Custom outro subtitle")
+
+    # Style
+    accent_color: str | None = Field(default=None, description="Accent color (e.g., #3B82F6)")
+    background_color: str | None = Field(default=None, description="Overlay background color")
+    text_color: str | None = Field(default=None, description="Text color")
 
 
 class VideoGenerateRequest(BaseModel):
@@ -34,6 +56,12 @@ class VideoGenerateRequest(BaseModel):
     resolution: str = Field(default="1080p", description="Video resolution")
     cookies: list[dict] | None = Field(default=None, description="Cookies for authentication")
     max_shots: int = Field(default=20, ge=1, le=50, description="Maximum number of shots")
+
+    # Overlay configuration
+    overlays: OverlayOptions | None = Field(
+        default=None,
+        description="Overlay configuration (intro, outro, step labels, etc.)"
+    )
 
 
 class VideoJobResponse(BaseModel):
@@ -220,6 +248,24 @@ async def generate_video(
     # Generate job ID
     job_id = f"vid_{int(datetime.utcnow().timestamp() * 1000)}"
 
+    # Build overlay config from request or use defaults
+    overlay_config = OverlayConfig()
+    if request.overlays:
+        overlay_config = OverlayConfig(
+            enable_intro=request.overlays.enable_intro,
+            enable_outro=request.overlays.enable_outro,
+            enable_step_labels=request.overlays.enable_step_labels,
+            enable_progress_bar=request.overlays.enable_progress_bar,
+            enable_captions=request.overlays.enable_captions,
+            intro_title=request.overlays.intro_title,
+            intro_subtitle=request.overlays.intro_subtitle,
+            outro_title=request.overlays.outro_title,
+            outro_subtitle=request.overlays.outro_subtitle,
+            accent_color=request.overlays.accent_color,
+            background_color=request.overlays.background_color,
+            text_color=request.overlays.text_color,
+        )
+
     # Create job config
     config = VideoJobConfig(
         url=request.url,
@@ -228,6 +274,7 @@ async def generate_video(
         resolution=request.resolution,
         cookies=request.cookies,
         max_shots=request.max_shots,
+        overlays=overlay_config,
     )
 
     # Create job
