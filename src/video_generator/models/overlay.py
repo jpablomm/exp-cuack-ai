@@ -73,6 +73,10 @@ class OverlayStyle(BaseModel):
         default=8,
         description="Border radius in pixels",
     )
+    logo_url: str | None = Field(
+        default=None,
+        description="URL of logo image to display on title/outro cards",
+    )
 
     def to_css_vars(self) -> dict[str, Any]:
         """Convert style to CSS variable dict for templates."""
@@ -86,6 +90,7 @@ class OverlayStyle(BaseModel):
             "body_size": self.body_size,
             "padding": self.padding,
             "border_radius": self.border_radius,
+            "logo_url": self.logo_url,
         }
 
 

@@ -135,11 +135,13 @@ class OverlayService:
             PIL Image (RGB)
         """
         style = style or OverlayStyle()
+        css_vars = style.to_css_vars()
 
         html = self.jinja_env.get_template("title_card.html").render(
             title=title,
             subtitle=subtitle,
-            style=style.to_css_vars(),
+            style=css_vars,
+            logo_url=css_vars.get("logo_url"),
             width=settings.video_width,
             height=settings.video_height,
         )
@@ -334,11 +336,13 @@ class OverlayService:
             PIL Image (RGB)
         """
         style = style or OverlayStyle()
+        css_vars = style.to_css_vars()
 
         html = self.jinja_env.get_template("outro_card.html").render(
             title=title,
             subtitle=subtitle,
-            style=style.to_css_vars(),
+            style=css_vars,
+            logo_url=css_vars.get("logo_url"),
             width=settings.video_width,
             height=settings.video_height,
         )

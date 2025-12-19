@@ -18,6 +18,7 @@ from PIL import Image
 from video_generator.models.brand_colors import (
     BrandColors,
     ExtractedColor,
+    ExtractedLogo,
     hex_to_rgb,
     rgb_to_hex,
     parse_rgb_string,
@@ -103,6 +104,15 @@ class BrandColorExtractor:
 
         # Select best colors from all extracted
         brand_colors = self._select_best_colors(extracted)
+
+        # Extract logo
+        try:
+            logo = await self._extract_logo(page)
+            if logo:
+                brand_colors.logo = logo
+                logger.info(f"Logo extracted: {logo.source} ({logo.url[:50]}...)")
+        except Exception as e:
+            logger.warning(f"Logo extraction failed: {e}")
 
         if brand_colors.has_usable_colors():
             logger.info(
@@ -462,3 +472,326 @@ class BrandColorExtractor:
             if is_unique:
                 unique.append(color)
         return unique
+
+    # =========================================================================
+    # Logo Extraction
+    # =========================================================================
+
+    async def _extract_logo(self, page: Page) -> ExtractedLogo | None:
+        """Extract logo from a Playwright page.
+
+        Tries multiple sources in order of preference:
+        1. apple-touch-icon (highest quality, designed for hi-res displays)
+        2. og:image (social sharing, often includes logo)
+        3. favicon (fallback, usually small)
+        4. DOM elements (img with logo/brand class)
+
+        Args:
+            page: Playwright page object.
+
+        Returns:
+            ExtractedLogo or None if not found.
+        """
+        base_url = page.url
+
+        # Try each source in order of priority
+        logo = await self._extract_apple_touch_icon(page, base_url)
+        if logo:
+            return logo
+
+        logo = await self._extract_og_image(page, base_url)
+        if logo:
+            return logo
+
+        logo = await self._extract_favicon(page, base_url)
+        if logo:
+            return logo
+
+        logo = await self._extract_dom_logo(page, base_url)
+        if logo:
+            return logo
+
+        return None
+
+    async def _extract_apple_touch_icon(
+        self, page: Page, base_url: str
+    ) -> ExtractedLogo | None:
+        """Extract apple-touch-icon.
+
+        This is the highest quality source - specifically designed for
+        high-resolution displays (180x180 or larger).
+        """
+        result = await page.evaluate("""
+            () => {
+                // Try apple-touch-icon (highest quality)
+                const icons = [
+                    document.querySelector('link[rel="apple-touch-icon"][sizes="180x180"]'),
+                    document.querySelector('link[rel="apple-touch-icon"][sizes="152x152"]'),
+                    document.querySelector('link[rel="apple-touch-icon"]'),
+                    document.querySelector('link[rel="apple-touch-icon-precomposed"]'),
+                ];
+
+                for (const icon of icons) {
+                    if (icon && icon.href) {
+                        const sizes = icon.getAttribute('sizes');
+                        let width = null, height = null;
+                        if (sizes) {
+                            const parts = sizes.split('x');
+                            if (parts.length === 2) {
+                                width = parseInt(parts[0]);
+                                height = parseInt(parts[1]);
+                            }
+                        }
+                        return {
+                            url: icon.href,
+                            width: width,
+                            height: height,
+                        };
+                    }
+                }
+                return null;
+            }
+        """)
+
+        if result and result.get("url"):
+            url = self._resolve_url(result["url"], base_url)
+            return ExtractedLogo(
+                url=url,
+                source="apple_touch_icon",
+                width=result.get("width"),
+                height=result.get("height"),
+                is_svg=url.endswith(".svg"),
+                confidence=1.0,  # Highest confidence - purpose-made for icons
+            )
+
+        return None
+
+    async def _extract_og_image(self, page: Page, base_url: str) -> ExtractedLogo | None:
+        """Extract og:image for social sharing.
+
+        Note: og:image often contains more than just a logo (full banners),
+        so confidence is lower.
+        """
+        result = await page.evaluate("""
+            () => {
+                const ogImage = document.querySelector('meta[property="og:image"]');
+                if (ogImage && ogImage.content) {
+                    return { url: ogImage.content };
+                }
+
+                // Try Twitter image as fallback
+                const twitterImage = document.querySelector('meta[name="twitter:image"]');
+                if (twitterImage && twitterImage.content) {
+                    return { url: twitterImage.content };
+                }
+
+                return null;
+            }
+        """)
+
+        if result and result.get("url"):
+            url = self._resolve_url(result["url"], base_url)
+            # Lower confidence because og:image is often a full banner, not just logo
+            return ExtractedLogo(
+                url=url,
+                source="og_image",
+                is_svg=url.endswith(".svg"),
+                confidence=0.6,
+            )
+
+        return None
+
+    async def _extract_favicon(self, page: Page, base_url: str) -> ExtractedLogo | None:
+        """Extract favicon as last resort.
+
+        Favicons are typically small (16x16, 32x32), so confidence is lower.
+        We prefer SVG favicons when available.
+        """
+        result = await page.evaluate("""
+            () => {
+                // Prefer SVG favicon (scalable)
+                const svgIcon = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
+                if (svgIcon && svgIcon.href) {
+                    return { url: svgIcon.href, is_svg: true };
+                }
+
+                // Try larger favicons
+                const icons = [
+                    document.querySelector('link[rel="icon"][sizes="192x192"]'),
+                    document.querySelector('link[rel="icon"][sizes="128x128"]'),
+                    document.querySelector('link[rel="icon"][sizes="96x96"]'),
+                    document.querySelector('link[rel="icon"][sizes="64x64"]'),
+                    document.querySelector('link[rel="icon"][sizes="32x32"]'),
+                    document.querySelector('link[rel="shortcut icon"]'),
+                    document.querySelector('link[rel="icon"]'),
+                ];
+
+                for (const icon of icons) {
+                    if (icon && icon.href) {
+                        const sizes = icon.getAttribute('sizes');
+                        let width = null, height = null;
+                        if (sizes) {
+                            const parts = sizes.split('x');
+                            if (parts.length === 2) {
+                                width = parseInt(parts[0]);
+                                height = parseInt(parts[1]);
+                            }
+                        }
+                        return {
+                            url: icon.href,
+                            width: width,
+                            height: height,
+                            is_svg: icon.href.endsWith('.svg'),
+                        };
+                    }
+                }
+
+                return null;
+            }
+        """)
+
+        if result and result.get("url"):
+            url = self._resolve_url(result["url"], base_url)
+            is_svg = result.get("is_svg", False) or url.endswith(".svg")
+            width = result.get("width")
+
+            # Calculate confidence based on size and format
+            confidence = 0.5  # Base confidence for favicon
+            if is_svg:
+                confidence = 0.85  # SVG scales perfectly
+            elif width and width >= 128:
+                confidence = 0.7  # Large favicon
+            elif width and width >= 64:
+                confidence = 0.6
+
+            return ExtractedLogo(
+                url=url,
+                source="favicon",
+                width=width,
+                height=result.get("height"),
+                is_svg=is_svg,
+                confidence=confidence,
+            )
+
+        return None
+
+    async def _extract_dom_logo(self, page: Page, base_url: str) -> ExtractedLogo | None:
+        """Extract logo from DOM elements.
+
+        Looks for img elements with logo/brand-related classes or in header.
+        """
+        result = await page.evaluate("""
+            () => {
+                // Selectors for logo elements (in order of priority)
+                const selectors = [
+                    'header img[class*="logo"]',
+                    'nav img[class*="logo"]',
+                    '[class*="logo"] img',
+                    '[class*="brand"] img',
+                    'header a img',
+                    '.navbar img',
+                    '[id*="logo"] img',
+                    'img[alt*="logo" i]',
+                    'img[class*="logo" i]',
+                ];
+
+                for (const selector of selectors) {
+                    try {
+                        const img = document.querySelector(selector);
+                        if (img && img.src) {
+                            // Skip tiny images or data URIs
+                            if (img.src.startsWith('data:')) continue;
+
+                            const rect = img.getBoundingClientRect();
+                            // Skip if not visible or too small
+                            if (rect.width < 20 || rect.height < 20) continue;
+
+                            return {
+                                url: img.src,
+                                width: Math.round(rect.width),
+                                height: Math.round(rect.height),
+                                is_svg: img.src.endsWith('.svg'),
+                            };
+                        }
+                    } catch (e) {
+                        // Selector might be invalid
+                    }
+                }
+
+                // Try SVG elements with logo class
+                const svgSelectors = [
+                    'header svg[class*="logo"]',
+                    '[class*="logo"] svg',
+                    'header a svg',
+                ];
+
+                for (const selector of svgSelectors) {
+                    try {
+                        const svg = document.querySelector(selector);
+                        if (svg) {
+                            // Serialize SVG to data URL
+                            const serializer = new XMLSerializer();
+                            const svgString = serializer.serializeToString(svg);
+                            const encoded = encodeURIComponent(svgString);
+                            const dataUrl = 'data:image/svg+xml,' + encoded;
+
+                            const rect = svg.getBoundingClientRect();
+                            return {
+                                url: dataUrl,
+                                width: Math.round(rect.width),
+                                height: Math.round(rect.height),
+                                is_svg: true,
+                            };
+                        }
+                    } catch (e) {
+                        // Serialization might fail
+                    }
+                }
+
+                return null;
+            }
+        """)
+
+        if result and result.get("url"):
+            url = result["url"]
+            # Don't resolve data URLs
+            if not url.startswith("data:"):
+                url = self._resolve_url(url, base_url)
+
+            return ExtractedLogo(
+                url=url,
+                source="dom_logo",
+                width=result.get("width"),
+                height=result.get("height"),
+                is_svg=result.get("is_svg", False),
+                confidence=0.75,  # Good confidence - found in actual DOM
+            )
+
+        return None
+
+    def _resolve_url(self, url: str, base_url: str) -> str:
+        """Resolve a potentially relative URL against the base URL.
+
+        Args:
+            url: URL to resolve (might be relative).
+            base_url: Base URL of the page.
+
+        Returns:
+            Absolute URL.
+        """
+        if url.startswith("http://") or url.startswith("https://"):
+            return url
+        if url.startswith("//"):
+            # Protocol-relative URL
+            return "https:" + url
+        if url.startswith("/"):
+            # Absolute path
+            from urllib.parse import urlparse
+
+            parsed = urlparse(base_url)
+            return f"{parsed.scheme}://{parsed.netloc}{url}"
+
+        # Relative path
+        from urllib.parse import urljoin
+
+        return urljoin(base_url, url)

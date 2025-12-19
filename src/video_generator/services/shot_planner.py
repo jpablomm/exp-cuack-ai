@@ -285,8 +285,23 @@ Remember: Use EXACT element IDs (like "btn_create_project_a1b2"), NOT element na
                 if site_model.get_element(eid)
             ]
 
-            # Get page URL from site model
-            page_url = shot_output.page_url or site_model.base_url
+            # Determine the correct page URL:
+            # 1. If AI specified a page_url, use it
+            # 2. Otherwise, infer from the first action's element (look up which page it's on)
+            # 3. Fall back to base_url if no elements
+            page_url = shot_output.page_url
+            if not page_url:
+                # Find the first element with a valid ID and use its page_url
+                for action in actions:
+                    if action.element_id:
+                        element = site_model.get_element(action.element_id)
+                        if element:
+                            page_url = element.page_url
+                            logger.debug(f"Shot {shot_output.sequence}: Inferred page_url from element {action.element_id}: {page_url}")
+                            break
+
+            if not page_url:
+                page_url = site_model.base_url
 
             shot = PlannedShot(
                 sequence=shot_output.sequence,

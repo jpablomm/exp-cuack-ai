@@ -100,6 +100,12 @@ class VideoJob(BaseModel):
     current_step: str | None = Field(default=None, description="Current processing step")
     step_progress: dict[str, Any] | None = Field(default=None, description="Per-step progress")
 
+    # Debug info (stores planning details for debugging)
+    debug_info: dict[str, Any] | None = Field(
+        default=None,
+        description="Debug info including site_model and shot_plan for troubleshooting"
+    )
+
     def update_status(self, status: VideoJobStatus, progress: int | None = None) -> None:
         """Update job status and optionally progress.
 

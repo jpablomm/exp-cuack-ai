@@ -251,6 +251,42 @@ class VideoGenerationWorkflow:
             state["shot_plan"] = shot_plan
             job.update_status(VideoJobStatus.PLANNING, progress=30)
 
+            # Store debug info for troubleshooting
+            site_model = state["site_model"]
+            job.debug_info = {
+                "site_model": {
+                    "base_url": site_model.base_url,
+                    "total_pages": site_model.total_pages,
+                    "total_elements": site_model.total_elements,
+                    "pages": [
+                        {
+                            "url": p.url,
+                            "page_type": p.page_type.value,
+                            "elements": [
+                                {"id": e.id, "role": e.role.value, "name": e.name[:50]}
+                                for e in p.elements[:20]  # Limit for brevity
+                            ]
+                        }
+                        for p in site_model.pages
+                    ]
+                },
+                "shot_plan": {
+                    "summary": shot_plan.summary,
+                    "shots": [
+                        {
+                            "sequence": s.sequence,
+                            "page_url": s.page_url,
+                            "description": s.description,
+                            "actions": [
+                                {"type": a.type.value, "element_id": a.element_id, "value": a.value}
+                                for a in s.actions
+                            ]
+                        }
+                        for s in shot_plan.shots
+                    ]
+                }
+            }
+
             logger.info(f"Planned {len(shot_plan.shots)} shots")
 
         except Exception as e:
@@ -422,25 +458,49 @@ class VideoGenerationWorkflow:
         # 2. Brand colors from site (if use_site_colors enabled)
         # 3. Default from settings
         accent_color = overlay_config.accent_color
-        if not accent_color and overlay_config.use_site_colors and brand_colors:
-            accent_color = brand_colors.get_accent_color(default=settings.overlay_accent_color)
-            if brand_colors.has_usable_colors():
-                logger.info(f"🎨 Using site brand color for overlays: {accent_color}")
+        logo_url = None
+
+        if overlay_config.use_site_colors and brand_colors:
+            if not accent_color:
+                accent_color = brand_colors.get_accent_color(default=settings.overlay_accent_color)
+                if brand_colors.has_usable_colors():
+                    logger.info(f"🎨 Using site brand color for overlays: {accent_color}")
+
+            # Extract logo URL if available
+            if brand_colors.has_logo():
+                logo_url = brand_colors.get_logo_url()
+                logger.info(f"🏷️ Using site logo in overlays: {logo_url[:60]}...")
 
         default_style = OverlayStyle(
             accent_color=accent_color or settings.overlay_accent_color,
             background_color=overlay_config.background_color or settings.overlay_background_color,
             text_color=overlay_config.text_color or settings.overlay_text_color,
             font_family=settings.overlay_font_family,
+            logo_url=logo_url,
         )
 
         intro = None
         if overlay_config.enable_intro and settings.enable_intro_card:
+            # Generate a clean intro title from the goal
+            intro_title = overlay_config.intro_title
+            if not intro_title:
+                # Use the goal directly, capitalize first letter
+                intro_title = job.config.goal
+                if intro_title and intro_title[0].islower():
+                    intro_title = intro_title[0].upper() + intro_title[1:]
+
+            # Generate a cleaner subtitle (domain only, not full URL)
+            intro_subtitle = overlay_config.intro_subtitle
+            if not intro_subtitle:
+                from urllib.parse import urlparse
+                parsed_url = urlparse(job.config.url)
+                intro_subtitle = parsed_url.netloc  # Just "demo.neatix.ai" not full URL
+
             intro = Overlay(
                 type=OverlayType.TITLE_CARD,
                 position=OverlayPosition.FULL_SCREEN,
-                title=overlay_config.intro_title or f"Demo: {job.config.goal}",
-                subtitle=overlay_config.intro_subtitle or job.config.url,
+                title=intro_title,
+                subtitle=intro_subtitle,
                 style=default_style,
             )
 
@@ -449,8 +509,8 @@ class VideoGenerationWorkflow:
             outro = Overlay(
                 type=OverlayType.OUTRO_CARD,
                 position=OverlayPosition.FULL_SCREEN,
-                title=overlay_config.outro_title or "Thanks for watching!",
-                subtitle=overlay_config.outro_subtitle or "Generated with Neatix Video",
+                title=overlay_config.outro_title or "Thanks for watching",
+                subtitle=overlay_config.outro_subtitle or "Questions? We're here to help.",
                 style=default_style,
             )
 

@@ -321,6 +321,37 @@ async def get_video_job(job_id: str):
     return job_to_response(job)
 
 
+@app.get("/api/videos/{job_id}/debug")
+async def get_video_job_debug(job_id: str):
+    """Get debug info for a video job.
+
+    Returns the site model and shot plan to help understand
+    what elements were found and what actions were planned.
+
+    Args:
+        job_id: Job identifier
+
+    Returns:
+        Debug info including site_model and shot_plan
+    """
+    job_store = await get_job_store()
+    job = await job_store.get(job_id)
+
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    return {
+        "job_id": job.id,
+        "status": job.status.value,
+        "config": {
+            "url": job.config.url,
+            "goal": job.config.goal,
+        },
+        "debug_info": job.debug_info,
+        "error": job.error,
+    }
+
+
 @app.get("/api/videos", response_model=VideoListResponse)
 async def list_video_jobs(
     limit: int = 20,

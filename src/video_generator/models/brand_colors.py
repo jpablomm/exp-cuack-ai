@@ -12,6 +12,24 @@ import re
 from pydantic import BaseModel, Field
 
 
+class ExtractedLogo(BaseModel):
+    """An extracted logo from a website."""
+
+    url: str = Field(description="URL of the logo image")
+    source: str = Field(
+        description="Extraction source: apple_touch_icon, og_image, favicon, dom_logo"
+    )
+    width: int | None = Field(default=None, description="Logo width in pixels")
+    height: int | None = Field(default=None, description="Logo height in pixels")
+    is_svg: bool = Field(default=False, description="Whether the logo is SVG")
+    confidence: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Confidence score for logo quality",
+    )
+
+
 class ExtractedColor(BaseModel):
     """A single extracted color with metadata."""
 
@@ -38,6 +56,12 @@ class BrandColors(BaseModel):
     Contains primary and secondary colors extracted from various sources,
     with confidence scores to help decide when to use them.
     """
+
+    # Logo
+    logo: ExtractedLogo | None = Field(
+        default=None,
+        description="Extracted logo image",
+    )
 
     # Primary colors (high confidence)
     primary: ExtractedColor | None = Field(
@@ -134,6 +158,30 @@ class BrandColors(BaseModel):
         if self.secondary and self.secondary.confidence >= min_confidence:
             return True
         return False
+
+    def get_logo_url(self, min_confidence: float = 0.5) -> str | None:
+        """Get the logo URL if available with sufficient confidence.
+
+        Args:
+            min_confidence: Minimum confidence threshold.
+
+        Returns:
+            Logo URL or None if not available.
+        """
+        if self.logo and self.logo.confidence >= min_confidence:
+            return self.logo.url
+        return None
+
+    def has_logo(self, min_confidence: float = 0.5) -> bool:
+        """Check if we have a usable logo.
+
+        Args:
+            min_confidence: Minimum confidence threshold.
+
+        Returns:
+            True if a logo is available with sufficient confidence.
+        """
+        return self.logo is not None and self.logo.confidence >= min_confidence
 
 
 # =============================================================================
