@@ -1,0 +1,50 @@
+version: '3.8'
+
+services:
+  video-generator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: neatix-video
+    ports:
+      - "8002:8002"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8002
+      - NODE_ENV=development
+      - DEBUG=true
+      - LOG_LEVEL=INFO
+      # AI (required)
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # GCS (required)
+      - GCS_PROJECT_ID=${GCS_PROJECT_ID}
+      - GCS_BUCKET_NAME=${GCS_BUCKET_NAME}
+      # Observability (optional)
+      - LOGFIRE_TOKEN=${LOGFIRE_TOKEN}
+      - LOGFIRE_PROJECT=neatix-video
+      - LOGFIRE_ENVIRONMENT=development
+    volumes:
+      # Mount local source for development (optional)
+      - ./src:/app/src:ro
+      # Mount GCS credentials if using local auth
+      - ${GOOGLE_APPLICATION_CREDENTIALS:-~/.config/gcloud/application_default_credentials.json}:/secrets/gcp-credentials.json:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Optional Redis for job queue (Phase 7)
+  redis:
+    image: redis:7-alpine
+    container_name: neatix-video-redis
+    ports:
+      - "6382:6379"
+    profiles:
+      - with-redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
