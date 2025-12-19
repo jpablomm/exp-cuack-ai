@@ -41,6 +41,10 @@ class CinematographyService:
     ) -> list[CapturedFrame]:
         """Apply cinematography effects to all frames in a shot.
 
+        P0 Fixes:
+        - Fix 2: Uses cursor_timeline from shot for real cursor positions
+        - Fix 3: Uses auto_zoom_targets from shot for action-based zooming
+
         Args:
             shot: Shot with frames and effects configuration
             element_positions: Dict mapping selectors to {x, y, width, height}
@@ -48,26 +52,219 @@ class CinematographyService:
         Returns:
             Updated frames with effects applied
         """
-        if not shot.effects:
+        if not shot.frames:
             return shot.frames
-
-        effects = shot.effects
 
         logger.info(f"Applying effects to shot {shot.sequence}: {len(shot.frames)} frames")
 
-        tasks = []
-        for frame in shot.frames:
-            task = self._apply_frame_effects(
-                frame=frame,
-                effects=effects,
-                element_positions=element_positions,
-            )
-            tasks.append(task)
+        # P0 Fix 3: Apply auto-zoom to frames based on action timing
+        if shot.auto_zoom_targets:
+            await self._apply_auto_zoom(shot)
 
-        # Process frames in parallel
-        await asyncio.gather(*tasks)
+        # Apply configured effects (highlight selectors, etc.)
+        if shot.effects:
+            tasks = []
+            for frame in shot.frames:
+                task = self._apply_frame_effects(
+                    frame=frame,
+                    effects=shot.effects,
+                    element_positions=element_positions,
+                )
+                tasks.append(task)
+            await asyncio.gather(*tasks)
+
+        # P0 Fix 2: Apply cursor animation based on real action positions
+        if shot.cursor_timeline:
+            await self._apply_cursor_from_timeline(shot)
 
         return shot.frames
+
+    async def _apply_auto_zoom(self, shot: Shot) -> None:
+        """Apply auto-zoom effects based on action timing.
+
+        P0 Fix 3: Automatically zoom to elements during click/type/hover actions.
+        This ensures the viewer's attention is drawn to where the action is happening.
+
+        Args:
+            shot: Shot with auto_zoom_targets populated from action execution
+        """
+        if not shot.frames or not shot.auto_zoom_targets:
+            return
+
+        frame_duration_ms = 1000 / settings.video_fps
+        zoom_applied = 0
+
+        for zoom_target in shot.auto_zoom_targets:
+            # Find frames that fall within this action's duration
+            action_start_ms = zoom_target["timestamp_ms"]
+            action_duration_ms = zoom_target.get("duration_ms", 1000)
+            action_end_ms = action_start_ms + action_duration_ms
+            bounds = zoom_target["bounds"]
+
+            for frame in shot.frames:
+                frame_time_ms = frame.timestamp_ms
+                if action_start_ms <= frame_time_ms <= action_end_ms:
+                    # Apply zoom centered on this element
+                    await self._apply_zoom_to_frame(
+                        frame=frame,
+                        zoom_factor=1.5,
+                        target_pos=bounds,
+                    )
+                    zoom_applied += 1
+
+        if zoom_applied > 0:
+            logger.debug(f"Applied auto-zoom to {zoom_applied} frames in shot {shot.sequence}")
+
+    async def _apply_zoom_to_frame(
+        self,
+        frame: CapturedFrame,
+        zoom_factor: float,
+        target_pos: dict[str, int],
+    ) -> None:
+        """Apply zoom effect to a single frame.
+
+        Args:
+            frame: Frame to zoom
+            zoom_factor: Zoom magnification
+            target_pos: Target element bounds to center zoom on
+        """
+        image_path = Path(frame.image_path)
+        if not image_path.exists():
+            return
+
+        loop = asyncio.get_event_loop()
+        img = await loop.run_in_executor(None, Image.open, image_path)
+        img = await self._apply_zoom(img, zoom_factor, target_pos)
+        await loop.run_in_executor(None, img.save, image_path)
+
+    async def _apply_cursor_from_timeline(self, shot: Shot) -> None:
+        """Apply cursor animation based on recorded action positions.
+
+        P0 Fix 2: Uses the actual cursor positions recorded during action
+        execution, not hardcoded start/end positions.
+
+        Args:
+            shot: Shot with cursor_timeline populated from action execution
+        """
+        if not shot.frames or not shot.cursor_timeline:
+            return
+
+        # Get cursor image
+        cursor = await self._get_cursor_image()
+        loop = asyncio.get_event_loop()
+
+        frame_duration_ms = 1000 / settings.video_fps
+
+        # Build a mapping of timestamp -> cursor position
+        # For frames between cursor positions, interpolate
+        cursor_positions = shot.cursor_timeline
+
+        for frame in shot.frames:
+            frame_time_ms = frame.timestamp_ms
+
+            # Find the cursor position closest to this frame's time
+            cursor_pos = self._interpolate_cursor_position(
+                cursor_positions, frame_time_ms
+            )
+
+            if cursor_pos:
+                # Apply cursor with click ripple if this is an action frame
+                is_click = any(
+                    abs(cp["timestamp_ms"] - frame_time_ms) < 100
+                    and cp["action_type"] == "click"
+                    for cp in cursor_positions
+                )
+
+                await loop.run_in_executor(
+                    None,
+                    self._overlay_cursor_with_ripple if is_click else self._overlay_cursor,
+                    frame.image_path,
+                    cursor,
+                    cursor_pos,
+                )
+
+    def _interpolate_cursor_position(
+        self,
+        cursor_timeline: list[dict],
+        frame_time_ms: int,
+    ) -> tuple[int, int] | None:
+        """Interpolate cursor position for a given frame time.
+
+        Args:
+            cursor_timeline: List of {timestamp_ms, x, y, action_type}
+            frame_time_ms: Frame timestamp in ms
+
+        Returns:
+            (x, y) cursor position or None
+        """
+        if not cursor_timeline:
+            return None
+
+        # Find positions before and after this frame time
+        before = None
+        after = None
+
+        for pos in cursor_timeline:
+            if pos["timestamp_ms"] <= frame_time_ms:
+                before = pos
+            if pos["timestamp_ms"] >= frame_time_ms and after is None:
+                after = pos
+                break
+
+        if before is None and after is None:
+            return None
+        if before is None:
+            return (after["x"], after["y"])
+        if after is None:
+            return (before["x"], before["y"])
+        if before == after:
+            return (before["x"], before["y"])
+
+        # Linear interpolation between before and after
+        t_range = after["timestamp_ms"] - before["timestamp_ms"]
+        if t_range == 0:
+            return (before["x"], before["y"])
+
+        t = (frame_time_ms - before["timestamp_ms"]) / t_range
+        x = int(before["x"] + (after["x"] - before["x"]) * t)
+        y = int(before["y"] + (after["y"] - before["y"]) * t)
+
+        return (x, y)
+
+    def _overlay_cursor_with_ripple(
+        self,
+        frame_path: str,
+        cursor: Image.Image,
+        position: tuple[int, int],
+    ) -> None:
+        """Overlay cursor with click ripple effect.
+
+        P0 Fix 2: Shows a visual ripple when clicking to make the action
+        more visible to viewers.
+
+        Args:
+            frame_path: Path to frame image
+            cursor: Cursor image
+            position: Cursor position (x, y)
+        """
+        img = Image.open(frame_path).convert("RGBA")
+        draw = ImageDraw.Draw(img)
+
+        # Draw ripple circles
+        ripple_color = (66, 133, 244, 100)  # Semi-transparent blue
+        for radius in [30, 20, 10]:
+            x, y = position
+            draw.ellipse(
+                [x - radius, y - radius, x + radius, y + radius],
+                outline=ripple_color,
+                width=2,
+            )
+
+        # Add cursor
+        cursor_rgba = cursor.convert("RGBA")
+        img.paste(cursor_rgba, position, cursor_rgba)
+
+        img.convert("RGB").save(frame_path)
 
     async def _apply_frame_effects(
         self,

@@ -37,6 +37,7 @@ from video_generator.models.shot import (
     ShotActionType,
     CapturedFrame,
     CinematographyEffect,
+    ActionResult,
 )
 from video_generator.services.browser_service import BrowserService, get_browser_service
 
@@ -141,6 +142,11 @@ class ShotExecutor:
     ) -> tuple[Shot, ElementPositions, list[tuple[int, int]]]:
         """Execute a single shot with frame capture.
 
+        P0 Fixes implemented:
+        - Fix 1: Track action success/failure
+        - Fix 2: Record cursor positions at action time
+        - Fix 3: Record element bounds for auto-zoom
+
         Args:
             page: Playwright page
             planned_shot: Planned shot with element IDs
@@ -163,14 +169,24 @@ class ShotExecutor:
         # Calculate frames needed
         total_frames = (planned_shot.duration_ms * self.fps) // 1000
 
-        # Convert planned actions to ShotActions
+        # Convert planned actions to ShotActions (P0 Fix 1: validate element IDs first)
         shot_actions = []
+        valid_action_count = 0
         for action in planned_shot.actions:
             shot_action = self._convert_action(action, site_model)
             if shot_action:
                 shot_actions.append(shot_action)
+                if action.element_id:
+                    # Check if element actually exists
+                    if site_model.get_element(action.element_id):
+                        valid_action_count += 1
+                    else:
+                        logger.warning(f"⚠️ Element not found: {action.element_id}")
+                else:
+                    # Non-element actions (scroll, wait) are valid
+                    valid_action_count += 1
 
-        # Build cinematography effects
+        # Build cinematography effects (will be enhanced by auto-zoom)
         effects = None
         if planned_shot.focus_element_id or planned_shot.highlight_element_ids:
             focus_element = site_model.get_element(planned_shot.focus_element_id) if planned_shot.focus_element_id else None
@@ -205,20 +221,35 @@ class ShotExecutor:
                 self._capture_frames(page, shot, shot_dir, total_frames, frames)
             )
 
-            # Execute actions concurrently with capture
-            action_task = asyncio.create_task(
-                self._execute_actions_with_tracking(
-                    page, planned_shot.actions, site_model,
-                    element_positions, cursor_positions
-                )
+            # Execute actions with P0 tracking (cursor, zoom targets, success/failure)
+            action_results = await self._execute_actions_with_p0_tracking(
+                page=page,
+                shot=shot,
+                planned_actions=planned_shot.actions,
+                site_model=site_model,
+                element_positions=element_positions,
+                cursor_positions=cursor_positions,
             )
 
-            # Wait for both
-            await asyncio.gather(capture_task, action_task)
+            # Wait for frame capture to complete
+            await capture_task
+
+            # Update shot with action results (P0 Fix 1)
+            shot.actions_executed = sum(1 for r in action_results if r.success)
+            shot.actions_failed = sum(1 for r in action_results if not r.success)
 
             shot.mark_captured(frames)
 
-            logger.debug(f"Shot {shot.sequence}: {len(frames)} frames, {len(element_positions)} positions")
+            logger.info(
+                f"✅ Shot {shot.sequence}: {len(frames)} frames, "
+                f"{shot.actions_executed}/{len(action_results)} actions succeeded"
+            )
+
+            # Log warning if all actions failed (step label should be hidden)
+            if shot.all_actions_failed:
+                logger.warning(
+                    f"⚠️ Shot {shot.sequence} had all actions fail - step label will be hidden"
+                )
 
         except Exception as e:
             logger.error(f"Error executing shot {shot.sequence}: {e}")
@@ -301,34 +332,190 @@ class ShotExecutor:
             except Exception as e:
                 logger.warning(f"Failed to capture frame {frame_num}: {e}")
 
-    async def _execute_actions_with_tracking(
+    async def _execute_actions_with_p0_tracking(
         self,
         page: Page,
-        actions: list[PlannedAction],
+        shot: Shot,
+        planned_actions: list[PlannedAction],
         site_model: SiteModel,
         element_positions: ElementPositions,
         cursor_positions: list[tuple[int, int]],
-    ) -> None:
-        """Execute actions while tracking element positions."""
-        for action in actions:
+    ) -> list[ActionResult]:
+        """Execute actions with P0 tracking for cursor, zoom, and success/failure.
+
+        P0 Fix 1: Track action success/failure with ActionResult
+        P0 Fix 2: Record cursor positions at action time for visualization
+        P0 Fix 3: Record element bounds for auto-zoom
+
+        Args:
+            page: Playwright page
+            shot: Shot model to update with cursor/zoom data
+            planned_actions: List of planned actions
+            site_model: Site model for locator lookup
+            element_positions: Dict to populate with element positions
+            cursor_positions: List to populate with cursor positions
+
+        Returns:
+            List of ActionResult for each action
+        """
+        results: list[ActionResult] = []
+        shot_start_time = asyncio.get_event_loop().time()
+
+        for i, action in enumerate(planned_actions):
+            # Calculate timestamp relative to shot start
+            current_time = asyncio.get_event_loop().time()
+            timestamp_ms = int((current_time - shot_start_time) * 1000)
+
+            result = ActionResult(timestamp_ms=timestamp_ms)
+
             try:
-                # Get element and track position
+                # Get element position for cursor and zoom tracking
+                element_bounds = None
                 if action.element_id:
                     element = site_model.get_element(action.element_id)
                     if element:
-                        position = await self._get_element_position(page, element.locator)
-                        if position:
-                            element_positions[action.element_id] = position
-                            # Track cursor position
-                            center_x = position["x"] + position["width"] // 2
-                            center_y = position["y"] + position["height"] // 2
+                        element_bounds = await self._get_element_position(page, element.locator)
+                        if element_bounds:
+                            element_positions[action.element_id] = element_bounds
+
+                            # P0 Fix 2: Record cursor position
+                            center_x = element_bounds["x"] + element_bounds["width"] // 2
+                            center_y = element_bounds["y"] + element_bounds["height"] // 2
                             cursor_positions.append((center_x, center_y))
+                            result.cursor_position = (center_x, center_y)
+                            result.element_bounds = element_bounds
+
+                            # Record in shot's cursor timeline
+                            shot.add_cursor_position(
+                                timestamp_ms=timestamp_ms,
+                                x=center_x,
+                                y=center_y,
+                                action_type=action.type.value,
+                            )
+
+                            # P0 Fix 3: Record auto-zoom target for element-based actions
+                            if action.type in [ActionType.CLICK, ActionType.TYPE, ActionType.HOVER]:
+                                shot.add_zoom_target(
+                                    timestamp_ms=timestamp_ms,
+                                    bounds=element_bounds,
+                                    action_type=action.type.value,
+                                    duration_ms=action.duration_ms,
+                                )
+                        else:
+                            logger.warning(f"⚠️ Could not get bounds for element: {action.element_id}")
+                    else:
+                        # P0 Fix 1: Element not found - mark action as failed
+                        logger.warning(f"⚠️ Element not found in registry: {action.element_id}")
+                        result.success = False
+                        result.error = f"Element not found: {action.element_id}"
+                        results.append(result)
+                        continue
 
                 # Execute the action
-                await self._execute_action(page, action, site_model)
+                success = await self._execute_action_with_result(page, action, site_model)
+
+                result.success = success
+                if not success:
+                    result.error = "Action execution failed"
 
             except Exception as e:
-                logger.warning(f"Action failed ({action.type}): {e}")
+                logger.warning(f"⚠️ Action failed ({action.type}): {e}")
+                result.success = False
+                result.error = str(e)
+
+            results.append(result)
+
+            # Update the corresponding ShotAction with result
+            if i < len(shot.actions):
+                shot.actions[i].result = result
+
+        return results
+
+    async def _execute_action_with_result(
+        self,
+        page: Page,
+        action: PlannedAction,
+        site_model: SiteModel,
+    ) -> bool:
+        """Execute a single action and return success/failure.
+
+        P0 Fix 1: Returns True if action succeeded, False if it failed.
+        This is used to track which actions actually executed so we can
+        hide step labels for shots where all actions failed.
+
+        Args:
+            page: Playwright page
+            action: Planned action to execute
+            site_model: Site model for locator lookup
+
+        Returns:
+            True if action succeeded, False otherwise
+        """
+        try:
+            # Get locator from element ID
+            locator = None
+            if action.element_id:
+                element = site_model.get_element(action.element_id)
+                if element:
+                    locator = self._resolve_locator(page, element.locator)
+                else:
+                    logger.warning(f"Element not found: {action.element_id}")
+                    return False
+
+            # Execute based on action type
+            if action.type == ActionType.CLICK:
+                if locator:
+                    await locator.click(timeout=10000)
+                    await asyncio.sleep(action.duration_ms / 1000)
+                    return True
+                return False
+
+            elif action.type == ActionType.TYPE:
+                if locator and action.value:
+                    await locator.fill("")  # Clear first
+                    await locator.press_sequentially(action.value, delay=50)
+                    await asyncio.sleep(action.duration_ms / 1000)
+                    return True
+                return False
+
+            elif action.type == ActionType.SCROLL:
+                scroll_value = action.value or "300"
+                if scroll_value.lower() == "down":
+                    scroll_amount = 400
+                elif scroll_value.lower() == "up":
+                    scroll_amount = -400
+                else:
+                    try:
+                        scroll_amount = int(scroll_value)
+                    except ValueError:
+                        scroll_amount = 300
+                await page.evaluate(f"window.scrollBy(0, {scroll_amount})")
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.HOVER:
+                if locator:
+                    await locator.hover(timeout=10000)
+                    await asyncio.sleep(action.duration_ms / 1000)
+                    return True
+                return False
+
+            elif action.type == ActionType.WAIT:
+                await asyncio.sleep(action.duration_ms / 1000)
+                return True
+
+            elif action.type == ActionType.NAVIGATE:
+                if action.value:
+                    await page.goto(action.value, wait_until="domcontentloaded")
+                    await asyncio.sleep(action.duration_ms / 1000)
+                    return True
+                return False
+
+            return False
+
+        except Exception as e:
+            logger.warning(f"Action execution failed: {e}")
+            return False
 
     async def _execute_action(
         self,
@@ -336,58 +523,8 @@ class ShotExecutor:
         action: PlannedAction,
         site_model: SiteModel,
     ) -> None:
-        """Execute a single action.
-
-        Looks up the locator from SiteModel and executes via Playwright.
-        """
-        # Get locator from element ID
-        locator = None
-        if action.element_id:
-            element = site_model.get_element(action.element_id)
-            if element:
-                locator = self._resolve_locator(page, element.locator)
-            else:
-                logger.warning(f"Element not found: {action.element_id}")
-                return
-
-        # Execute based on action type
-        if action.type == ActionType.CLICK:
-            if locator:
-                await locator.click(timeout=10000)
-                await asyncio.sleep(action.duration_ms / 1000)
-
-        elif action.type == ActionType.TYPE:
-            if locator and action.value:
-                await locator.fill("")  # Clear first
-                await locator.press_sequentially(action.value, delay=50)
-                await asyncio.sleep(action.duration_ms / 1000)
-
-        elif action.type == ActionType.SCROLL:
-            scroll_value = action.value or "300"
-            if scroll_value.lower() == "down":
-                scroll_amount = 400
-            elif scroll_value.lower() == "up":
-                scroll_amount = -400
-            else:
-                try:
-                    scroll_amount = int(scroll_value)
-                except ValueError:
-                    scroll_amount = 300
-            await page.evaluate(f"window.scrollBy(0, {scroll_amount})")
-            await asyncio.sleep(action.duration_ms / 1000)
-
-        elif action.type == ActionType.HOVER:
-            if locator:
-                await locator.hover(timeout=10000)
-                await asyncio.sleep(action.duration_ms / 1000)
-
-        elif action.type == ActionType.WAIT:
-            await asyncio.sleep(action.duration_ms / 1000)
-
-        elif action.type == ActionType.NAVIGATE:
-            if action.value:
-                await page.goto(action.value, wait_until="domcontentloaded")
-                await asyncio.sleep(action.duration_ms / 1000)
+        """Execute a single action (legacy method, delegates to _execute_action_with_result)."""
+        await self._execute_action_with_result(page, action, site_model)
 
     def _resolve_locator(self, page: Page, locator_str: str) -> Locator:
         """Convert locator string to Playwright Locator.

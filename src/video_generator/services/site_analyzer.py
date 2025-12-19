@@ -239,24 +239,21 @@ class SiteAnalyzer:
         url: str,
         goal: str,
     ) -> SitePage:
-        """Analyze a single page using accessibility tree."""
+        """Analyze a single page using DOM-based element extraction.
+
+        Note: page.accessibility.snapshot() was removed from Playwright.
+        We now use JavaScript-based DOM extraction with get_by_role locators.
+        """
         parsed_url = urlparse(url)
         title = await page.title()
 
-        # Get accessibility snapshot - key step!
-        try:
-            snapshot = await page.accessibility.snapshot()
-            logger.debug(f"Got a11y snapshot for {url}: {snapshot is not None}")
-        except Exception as e:
-            logger.warning(f"Failed to get a11y snapshot: {e}")
-            snapshot = None
-
-        # Extract elements from accessibility tree
+        # Extract elements from DOM using JavaScript
         elements: list[SiteElement] = []
-        if snapshot:
-            elements = await self._extract_elements_from_snapshot(
-                page, snapshot, url
-            )
+        try:
+            elements = await self._extract_elements_from_dom(page, url)
+            logger.debug(f"Extracted {len(elements)} elements from {url}")
+        except Exception as e:
+            logger.warning(f"Failed to extract elements: {e}")
 
         # Detect page type
         page_type = self._detect_page_type(parsed_url.path, title, elements)
@@ -284,6 +281,128 @@ class SiteAnalyzer:
             analyzed_at=datetime.utcnow(),
             element_count=len(elements),
         )
+
+    async def _extract_elements_from_dom(
+        self,
+        page: Page,
+        page_url: str,
+    ) -> list[SiteElement]:
+        """Extract interactive elements from DOM using JavaScript.
+
+        This replaces the deprecated page.accessibility.snapshot() API.
+        Uses robust selectors (role + name) for Playwright locators.
+        """
+        raw_elements = await page.evaluate("""
+            () => {
+                const elements = [];
+                const seen = new Set();
+
+                // Helper to get accessible name
+                function getAccessibleName(el) {
+                    return (
+                        el.getAttribute('aria-label') ||
+                        el.getAttribute('title') ||
+                        el.innerText?.trim().slice(0, 100) ||
+                        el.value ||
+                        el.placeholder ||
+                        el.alt ||
+                        ''
+                    ).trim();
+                }
+
+                // Helper to generate unique ID
+                function generateId(role, name) {
+                    const baseName = name.toLowerCase()
+                        .replace(/[^a-z0-9]+/g, '_')
+                        .slice(0, 30);
+                    const hash = Math.random().toString(36).slice(2, 6);
+                    return `${role}_${baseName || 'unnamed'}_${hash}`;
+                }
+
+                // Extract buttons
+                document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]').forEach((el) => {
+                    if (el.offsetParent === null) return;
+                    const name = getAccessibleName(el);
+                    const key = `button:${name}`;
+                    if (seen.has(key) || !name) return;
+                    seen.add(key);
+                    elements.push({ role: 'button', name, id: generateId('btn', name) });
+                });
+
+                // Extract links
+                document.querySelectorAll('a[href], [role="link"]').forEach((el) => {
+                    if (el.offsetParent === null) return;
+                    const name = getAccessibleName(el);
+                    const href = el.href || '';
+                    const key = `link:${name}:${href}`;
+                    if (seen.has(key) || !name) return;
+                    seen.add(key);
+                    const isNavigation = href && !href.startsWith('javascript:') &&
+                        !href.startsWith('#') && href !== window.location.href;
+                    elements.push({ role: 'link', name, id: generateId('link', name), href, isNavigation });
+                });
+
+                // Extract text inputs
+                document.querySelectorAll('input[type="text"], input[type="email"], input[type="password"], input[type="search"], input:not([type]), textarea, [role="textbox"]').forEach((el) => {
+                    if (el.offsetParent === null) return;
+                    const name = getAccessibleName(el) || el.name || el.id || 'Input';
+                    const key = `textbox:${name}`;
+                    if (seen.has(key)) return;
+                    seen.add(key);
+                    elements.push({ role: 'textbox', name, id: generateId('input', name) });
+                });
+
+                // Extract dropdowns/selects
+                document.querySelectorAll('select, [role="combobox"]').forEach((el) => {
+                    if (el.offsetParent === null) return;
+                    const name = getAccessibleName(el) || el.name || 'Dropdown';
+                    const key = `combobox:${name}`;
+                    if (seen.has(key)) return;
+                    seen.add(key);
+                    elements.push({ role: 'combobox', name, id: generateId('select', name) });
+                });
+
+                // Extract checkboxes
+                document.querySelectorAll('input[type="checkbox"], [role="checkbox"]').forEach((el) => {
+                    if (el.offsetParent === null) return;
+                    const name = getAccessibleName(el) || el.name || 'Checkbox';
+                    const key = `checkbox:${name}`;
+                    if (seen.has(key)) return;
+                    seen.add(key);
+                    elements.push({ role: 'checkbox', name, id: generateId('checkbox', name) });
+                });
+
+                return elements.slice(0, 100);
+            }
+        """)
+
+        # Convert to SiteElement models
+        elements = []
+        for raw in raw_elements:
+            role_str = raw.get("role", "")
+            name = raw.get("name", "")
+            element_id = raw.get("id", "")
+
+            element_role = ARIA_ROLE_MAP.get(role_str)
+            if not element_role:
+                continue
+
+            # Build Playwright locator string
+            escaped_name = self._escape_name(name)
+            locator_str = f"get_by_role('{role_str}', name='{escaped_name}')"
+
+            element = SiteElement(
+                id=element_id,
+                locator=locator_str,
+                role=element_role,
+                name=name,
+                page_url=page_url,
+                is_navigation=raw.get("isNavigation", False),
+                navigates_to=raw.get("href") if raw.get("isNavigation") else None,
+            )
+            elements.append(element)
+
+        return elements
 
     async def _extract_elements_from_snapshot(
         self,

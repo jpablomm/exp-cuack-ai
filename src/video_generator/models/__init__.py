@@ -11,6 +11,7 @@ from video_generator.models.shot import (
     ShotActionType,
     CapturedFrame,
     CinematographyEffect,
+    ActionResult,
 )
 from video_generator.models.narration import (
     NarrationScript,
@@ -58,6 +59,7 @@ __all__ = [
     "ShotActionType",
     "CapturedFrame",
     "CinematographyEffect",
+    "ActionResult",
     # Narration
     "NarrationScript",
     "NarrationSegment",

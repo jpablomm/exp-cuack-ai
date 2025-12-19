@@ -306,7 +306,13 @@ class VideoGenerationWorkflow:
 
     @instrument_workflow("apply_cinematography")
     async def _apply_cinematography(self, state: VideoGenerationState) -> VideoGenerationState:
-        """Apply cinematography effects: zoom, highlights, cursor animation."""
+        """Apply cinematography effects: zoom, highlights, cursor animation.
+
+        P0 Fixes:
+        - Always processes shots for cursor timeline and auto-zoom
+        - Cursor animation uses real action positions, not hardcoded paths
+        - Auto-zoom is applied during click/type/hover actions
+        """
         job = state["job"]
         job.update_status(VideoJobStatus.CAPTURING, progress=52)
         job.current_step = "Applying visual effects..."
@@ -318,30 +324,32 @@ class VideoGenerationWorkflow:
 
             cinematography = CinematographyService()
             element_positions = state.get("element_positions", {})
-            cursor_positions = state.get("cursor_positions", [])
 
-            effects_applied = 0
+            shots_with_effects = 0
+            shots_with_cursor = 0
+            shots_with_zoom = 0
 
             for shot in state["shots"]:
-                if shot.effects:
-                    await cinematography.apply_effects(
-                        shot=shot,
-                        element_positions=element_positions,
-                    )
-                    effects_applied += 1
+                # P0 Fix: Always apply effects to process cursor_timeline and auto_zoom_targets
+                # The new apply_effects handles cursor and zoom even without shot.effects
+                await cinematography.apply_effects(
+                    shot=shot,
+                    element_positions=element_positions,
+                )
 
-                # Apply cursor animation
-                if settings.enable_cursor_animation and shot.frames and cursor_positions:
-                    start_pos = cursor_positions[0]
-                    end_pos = cursor_positions[-1] if len(cursor_positions) > 1 else start_pos
-                    await cinematography.add_cursor_animation(
-                        frames=shot.frames,
-                        start_pos=start_pos,
-                        end_pos=end_pos,
-                    )
+                # Track what was applied
+                if shot.effects:
+                    shots_with_effects += 1
+                if shot.cursor_timeline:
+                    shots_with_cursor += 1
+                if shot.auto_zoom_targets:
+                    shots_with_zoom += 1
 
             job.update_status(VideoJobStatus.CAPTURING, progress=55)
-            logger.info(f"Applied cinematography to {effects_applied} shots")
+            logger.info(
+                f"✅ Cinematography applied: {shots_with_effects} with effects, "
+                f"{shots_with_cursor} with cursor, {shots_with_zoom} with auto-zoom"
+            )
 
         except Exception as e:
             logger.warning(f"Cinematography failed: {e}, continuing without effects")

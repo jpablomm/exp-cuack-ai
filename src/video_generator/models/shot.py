@@ -18,6 +18,20 @@ class ShotActionType(str, Enum):
     NAVIGATE = "navigate"
 
 
+class ActionResult(BaseModel):
+    """Result of executing an action."""
+
+    success: bool = Field(default=False, description="Whether action executed successfully")
+    error: str | None = Field(default=None, description="Error message if failed")
+    timestamp_ms: int = Field(default=0, description="Timestamp when action was executed")
+    cursor_position: tuple[int, int] | None = Field(
+        default=None, description="Cursor position during action (x, y)"
+    )
+    element_bounds: dict[str, int] | None = Field(
+        default=None, description="Element bounding box {x, y, width, height}"
+    )
+
+
 class ShotAction(BaseModel):
     """A single action to perform during shot capture."""
 
@@ -26,6 +40,9 @@ class ShotAction(BaseModel):
     value: str | None = Field(default=None, description="Value for type action or scroll amount")
     duration_ms: int = Field(default=500, description="Action duration in milliseconds")
     description: str | None = Field(default=None, description="Human-readable action description")
+
+    # Execution result (populated during capture)
+    result: ActionResult | None = Field(default=None, description="Result of action execution")
 
 
 class CinematographyEffect(BaseModel):
@@ -100,6 +117,22 @@ class Shot(BaseModel):
     is_captured: bool = Field(default=False, description="Whether frames have been captured")
     error: str | None = Field(default=None, description="Error if capture failed")
 
+    # Action execution tracking (P0 Fix 1)
+    actions_executed: int = Field(default=0, description="Number of actions successfully executed")
+    actions_failed: int = Field(default=0, description="Number of actions that failed")
+
+    # Cursor tracking for visualization (P0 Fix 2)
+    cursor_timeline: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Cursor positions over time: [{timestamp_ms, x, y, action_type}]"
+    )
+
+    # Auto-zoom targets (P0 Fix 3)
+    auto_zoom_targets: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Elements to auto-zoom during actions: [{timestamp_ms, bounds, action_type}]"
+    )
+
     def mark_captured(self, frames: list[CapturedFrame]) -> None:
         """Mark shot as captured with frames.
 
@@ -131,3 +164,44 @@ class Shot(BaseModel):
             return self.duration_ms
 
         return max(f.timestamp_ms for f in self.frames)
+
+    @property
+    def has_successful_actions(self) -> bool:
+        """Check if any actions were successfully executed."""
+        return self.actions_executed > 0
+
+    @property
+    def all_actions_failed(self) -> bool:
+        """Check if all actions failed (should hide step label)."""
+        total_actions = len([a for a in self.actions if a.type != ShotActionType.WAIT])
+        return total_actions > 0 and self.actions_executed == 0
+
+    def add_cursor_position(
+        self,
+        timestamp_ms: int,
+        x: int,
+        y: int,
+        action_type: str,
+    ) -> None:
+        """Record cursor position at a specific time."""
+        self.cursor_timeline.append({
+            "timestamp_ms": timestamp_ms,
+            "x": x,
+            "y": y,
+            "action_type": action_type,
+        })
+
+    def add_zoom_target(
+        self,
+        timestamp_ms: int,
+        bounds: dict[str, int],
+        action_type: str,
+        duration_ms: int = 1000,
+    ) -> None:
+        """Record an element to auto-zoom during action."""
+        self.auto_zoom_targets.append({
+            "timestamp_ms": timestamp_ms,
+            "bounds": bounds,
+            "action_type": action_type,
+            "duration_ms": duration_ms,
+        })

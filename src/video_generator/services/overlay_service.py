@@ -722,6 +722,9 @@ class OverlayService:
     ) -> None:
         """Auto-apply step labels to all content shots.
 
+        P0 Fix 1: Skips shots where all actions failed - these shots don't
+        represent actual progress and showing step labels would be misleading.
+
         Skips intro/outro shots (those with empty descriptions).
 
         Args:
@@ -729,6 +732,8 @@ class OverlayService:
             style: Default style to use
         """
         step_number = 0
+        applied_count = 0
+        skipped_count = 0
 
         for shot in shots:
             # Skip intro/outro (empty description)
@@ -738,6 +743,16 @@ class OverlayService:
             step_number += 1
 
             if not shot.frames:
+                continue
+
+            # P0 Fix 1: Skip step label if all actions failed
+            # This prevents showing "Click the button" when nothing happened
+            if shot.all_actions_failed:
+                logger.warning(
+                    f"⚠️ Skipping step label for shot {shot.sequence}: "
+                    f"all {shot.actions_failed} actions failed"
+                )
+                skipped_count += 1
                 continue
 
             # Show step label for first 2 seconds (or entire shot if shorter)
@@ -756,8 +771,12 @@ class OverlayService:
             )
 
             await self._apply_overlay_to_frames(shot, overlay)
+            applied_count += 1
 
-        logger.info(f"Applied step labels to {step_number} shots")
+        logger.info(
+            f"Applied step labels to {applied_count} shots "
+            f"(skipped {skipped_count} with failed actions)"
+        )
 
     async def _apply_progress_bar(
         self,
