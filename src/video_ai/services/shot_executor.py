@@ -103,6 +103,10 @@ class ShotExecutor:
         """
         logger.info(f"Executing {len(shot_plan.shots)} shots for job {job_id}")
 
+        # Debug: Log planned shot sequences
+        planned_sequences = [s.sequence for s in shot_plan.shots]
+        logger.info(f"📊 Planned shot sequences: {planned_sequences}")
+
         executed_shots: list[Shot] = []
         all_element_positions: ElementPositions = {}
         all_cursor_positions: list[tuple[int, int]] = []
@@ -111,22 +115,41 @@ class ShotExecutor:
 
         async with browser.new_page(cookies=cookies) as page:
             for planned_shot in shot_plan.shots:
-                # Navigate if URL changed
-                if page.url != planned_shot.page_url:
-                    await browser.navigate(page, planned_shot.page_url)
-                    await browser.wait_for_stable(page)
+                try:
+                    # Navigate if URL changed
+                    if page.url != planned_shot.page_url:
+                        await browser.navigate(page, planned_shot.page_url)
+                        await browser.wait_for_stable(page)
 
-                # Execute and capture the shot
-                shot, positions, cursors = await self._execute_shot(
-                    page=page,
-                    planned_shot=planned_shot,
-                    site_model=site_model,
-                    job_id=job_id,
-                )
+                    # Execute and capture the shot
+                    shot, positions, cursors = await self._execute_shot(
+                        page=page,
+                        planned_shot=planned_shot,
+                        site_model=site_model,
+                        job_id=job_id,
+                    )
 
-                executed_shots.append(shot)
-                all_element_positions.update(positions)
-                all_cursor_positions.extend(cursors)
+                    executed_shots.append(shot)
+                    all_element_positions.update(positions)
+                    all_cursor_positions.extend(cursors)
+                    logger.debug(f"✅ Shot {planned_shot.sequence} executed successfully")
+                except Exception as e:
+                    logger.error(f"❌ Shot {planned_shot.sequence} execution failed: {e}")
+                    # Still create a placeholder shot so sequencing stays aligned
+                    from video_ai.models.shot import Shot
+                    placeholder_shot = Shot(
+                        sequence=planned_shot.sequence,
+                        description=planned_shot.description,
+                        url=planned_shot.page_url,
+                        duration_ms=planned_shot.duration_ms,
+                        error=str(e),
+                    )
+                    placeholder_shot.mark_failed(str(e))
+                    executed_shots.append(placeholder_shot)
+
+        # Debug: Log executed shot sequences
+        executed_sequences = [s.sequence for s in executed_shots]
+        logger.info(f"📊 Executed shot sequences: {executed_sequences}")
 
         logger.info(
             f"Executed {len(executed_shots)} shots, "
