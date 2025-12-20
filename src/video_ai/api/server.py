@@ -1171,6 +1171,16 @@ class NarrationScriptInput(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+# ==================== Edit Job Models ====================
+
+
+class ProcessEditRequest(BaseModel):
+    """Request from backend to process an edit job."""
+
+    edit_job_id: str = Field(..., description="Edit job ID from backend database")
+    callback_url: str | None = Field(default=None, description="URL to report progress")
+
+
 class SynthesizeAudioRequest(BaseModel):
     """Request for audio synthesis only."""
 
@@ -1237,6 +1247,74 @@ async def synthesize_audio(request: SynthesizeAudioRequest):
     except Exception as e:
         logger.error(f"Audio synthesis failed for job {request.job_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+# ==================== Edit Job Endpoints ====================
+
+
+async def process_edit_with_callbacks(
+    edit_job_id: str,
+    callback_url: str | None,
+) -> None:
+    """Process an edit job and report progress to backend via callbacks."""
+    from video_ai.services.backend_client import BackendClient
+    from video_ai.workflows.shot_edit_workflow import ShotEditWorkflow
+
+    # Create backend client if callback URL provided
+    backend_client: BackendClient | None = None
+    if callback_url:
+        backend_client = BackendClient(callback_url)
+
+    try:
+        # Create and run edit workflow
+        workflow = ShotEditWorkflow(backend_client=backend_client)
+        video_url = await workflow.run(edit_job_id)
+
+        if video_url:
+            logger.info(f"Edit job {edit_job_id} completed: {video_url}")
+        else:
+            logger.error(f"Edit job {edit_job_id} failed")
+
+    except Exception as e:
+        logger.error(f"Edit job {edit_job_id} failed: {e}")
+        if backend_client:
+            await backend_client.report_edit_failure(edit_job_id, str(e))
+    finally:
+        if backend_client:
+            await backend_client.close()
+
+
+@app.post("/api/process-edit")
+async def process_edit(
+    request: ProcessEditRequest,
+    background_tasks: BackgroundTasks,
+):
+    """Process an edit job (called by neatix-video-backend).
+
+    This endpoint receives an edit job ID and processes the changes,
+    reporting progress via callbacks to the backend.
+
+    Args:
+        request: Edit job processing request
+        background_tasks: FastAPI background tasks
+
+    Returns:
+        Acknowledgment that processing has started
+    """
+    logger.info(f"Received edit job {request.edit_job_id} from backend")
+
+    # Start processing in background
+    background_tasks.add_task(
+        process_edit_with_callbacks,
+        edit_job_id=request.edit_job_id,
+        callback_url=request.callback_url,
+    )
+
+    return {
+        "editJobId": request.edit_job_id,
+        "status": "processing",
+        "message": "Edit job processing started",
+    }
 
 
 # ==================== Server Runner ====================

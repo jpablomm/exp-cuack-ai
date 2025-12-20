@@ -133,6 +133,13 @@ class Shot(BaseModel):
         description="Elements to auto-zoom during actions: [{timestamp_ms, bounds, action_type}]"
     )
 
+    # Edit workflow fields
+    audio_url: str | None = Field(default=None, description="URL to audio file for this shot")
+    audio_needs_regen: bool = Field(default=False, description="Whether audio needs to be regenerated")
+    needs_recapture: bool = Field(default=False, description="Whether shot needs to be re-captured")
+    redo_notes: str | None = Field(default=None, description="Notes from user for redo")
+    insert_after: int = Field(default=0, description="For new shots: insert after this sequence")
+
     def mark_captured(self, frames: list[CapturedFrame]) -> None:
         """Mark shot as captured with frames.
 

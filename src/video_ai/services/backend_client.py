@@ -330,3 +330,115 @@ class BackendClient:
         except Exception as e:
             logger.warning(f"Failed to get shots for job {job_id}: {e}")
             return []
+
+    # ==================== Edit Job Methods ====================
+
+    async def get_edit_job(self, edit_job_id: str) -> dict[str, Any] | None:
+        """Get edit job details from backend.
+
+        Args:
+            edit_job_id: Edit job ID
+
+        Returns:
+            Edit job data including changes and shots, or None if not found
+        """
+        try:
+            client = await self._get_client()
+            response = await client.get(f"/internal/edit-jobs/{edit_job_id}")
+            response.raise_for_status()
+            return response.json()
+        except Exception as e:
+            logger.warning(f"Failed to get edit job {edit_job_id}: {e}")
+            return None
+
+    async def report_edit_progress(
+        self,
+        edit_job_id: str,
+        status: str,
+        progress: int,
+        current_step: str,
+    ) -> bool:
+        """Report edit job progress to backend.
+
+        Args:
+            edit_job_id: Edit job ID
+            status: Current status (LOADING_SHOTS, REGENERATING_SHOTS, etc.)
+            progress: Progress percentage (0-100)
+            current_step: Human-readable step description
+
+        Returns:
+            True if report was successful
+        """
+        try:
+            client = await self._get_client()
+            url = f"/internal/edit-jobs/{edit_job_id}/progress"
+            logger.info(f"Reporting edit progress to {self.backend_url}{url}: {status} {progress}%")
+            response = await client.post(
+                url,
+                json={
+                    "status": status,
+                    "progress": progress,
+                    "currentStep": current_step,
+                },
+            )
+            response.raise_for_status()
+            logger.info(f"✅ Edit progress reported: {status} {progress}%")
+            return True
+        except Exception as e:
+            logger.error(f"❌ Failed to report edit progress for {edit_job_id}: {e}")
+            return False
+
+    async def report_edit_complete(
+        self,
+        edit_job_id: str,
+        new_video_url: str,
+        duration_seconds: float,
+    ) -> bool:
+        """Report edit job completion to backend.
+
+        Args:
+            edit_job_id: Edit job ID
+            new_video_url: Signed URL to the edited video
+            duration_seconds: Video duration
+
+        Returns:
+            True if report was successful
+        """
+        try:
+            client = await self._get_client()
+            response = await client.post(
+                f"/internal/edit-jobs/{edit_job_id}/complete",
+                json={
+                    "newVideoUrl": new_video_url,
+                    "durationSeconds": duration_seconds,
+                },
+            )
+            response.raise_for_status()
+            logger.info(f"Reported edit completion for {edit_job_id}")
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to report edit completion for {edit_job_id}: {e}")
+            return False
+
+    async def report_edit_failure(self, edit_job_id: str, error: str) -> bool:
+        """Report edit job failure to backend.
+
+        Args:
+            edit_job_id: Edit job ID
+            error: Error message
+
+        Returns:
+            True if report was successful
+        """
+        try:
+            client = await self._get_client()
+            response = await client.post(
+                f"/internal/edit-jobs/{edit_job_id}/fail",
+                json={"error": error},
+            )
+            response.raise_for_status()
+            logger.info(f"Reported edit failure for {edit_job_id}: {error}")
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to report edit failure for {edit_job_id}: {e}")
+            return False
