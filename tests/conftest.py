@@ -1,8 +1,9 @@
 """Pytest configuration and fixtures."""
 
 import os
+from unittest.mock import MagicMock
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock
 
 # Set test environment variables before importing settings
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
@@ -15,7 +16,7 @@ os.environ["DEBUG"] = "false"
 @pytest.fixture
 def video_job_config():
     """Create a sample VideoJobConfig."""
-    from video_generator.models import VideoJobConfig
+    from video_ai.models import VideoJobConfig
 
     return VideoJobConfig(
         url="https://example.com",
@@ -30,7 +31,7 @@ def video_job_config():
 @pytest.fixture
 def video_job(video_job_config):
     """Create a sample VideoJob."""
-    from video_generator.models import VideoJob
+    from video_ai.models import VideoJob
 
     return VideoJob(
         id="vid_test_123",
@@ -41,7 +42,7 @@ def video_job(video_job_config):
 @pytest.fixture
 def sample_shot():
     """Create a sample Shot."""
-    from video_generator.models import Shot, ShotAction, ShotActionType
+    from video_ai.models import Shot, ShotAction, ShotActionType
 
     return Shot(
         sequence=1,
@@ -64,7 +65,7 @@ def sample_shot():
 @pytest.fixture
 def sample_narration_segment():
     """Create a sample NarrationSegment."""
-    from video_generator.models import NarrationSegment
+    from video_ai.models import NarrationSegment
 
     return NarrationSegment(
         shot_sequence=1,

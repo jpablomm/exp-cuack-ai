@@ -1,11 +1,12 @@
 """Integration tests for API endpoints."""
 
-import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
-from httpx import AsyncClient, ASGITransport
-
 # Set environment variables before importing app
 import os
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
 os.environ.setdefault("GCS_PROJECT_ID", "test-project")
 os.environ.setdefault("GCS_BUCKET_NAME", "test-bucket")
@@ -27,9 +28,9 @@ def mock_job_store():
 @pytest.fixture
 async def test_client(mock_job_store):
     """Create test client with mocked dependencies."""
-    with patch("video_generator.api.server.get_job_store", return_value=mock_job_store), \
-         patch("video_generator.api.server.shutdown_job_store", new_callable=AsyncMock):
-        from video_generator.api.server import app
+    with patch("video_ai.api.server.get_job_store", return_value=mock_job_store), \
+         patch("video_ai.api.server.shutdown_job_store", new_callable=AsyncMock):
+        from video_ai.api.server import app
 
         async with AsyncClient(
             transport=ASGITransport(app=app),
@@ -63,7 +64,7 @@ class TestVideoGenerateEndpoint:
     async def test_generate_video_success(self, test_client, mock_job_store):
         """Test starting a video generation job."""
         # Mock background task processing
-        with patch("video_generator.api.server.process_video_job", new_callable=AsyncMock):
+        with patch("video_ai.api.server.process_video_job", new_callable=AsyncMock):
             response = await test_client.post(
                 "/api/videos/generate",
                 json={
@@ -84,7 +85,7 @@ class TestVideoGenerateEndpoint:
     @pytest.mark.asyncio
     async def test_generate_video_with_cookies(self, test_client, mock_job_store):
         """Test video generation with authentication cookies."""
-        with patch("video_generator.api.server.process_video_job", new_callable=AsyncMock):
+        with patch("video_ai.api.server.process_video_job", new_callable=AsyncMock):
             response = await test_client.post(
                 "/api/videos/generate",
                 json={
@@ -140,7 +141,7 @@ class TestVideoJobEndpoint:
     @pytest.mark.asyncio
     async def test_get_job_success(self, test_client, mock_job_store):
         """Test getting an existing job."""
-        from video_generator.models import VideoJob, VideoJobConfig
+        from video_ai.models import VideoJob, VideoJobConfig
 
         job = VideoJob(
             id="vid_test_123",
@@ -175,7 +176,7 @@ class TestVideoListEndpoint:
     @pytest.mark.asyncio
     async def test_list_videos_with_results(self, test_client, mock_job_store):
         """Test listing videos with results."""
-        from video_generator.models import VideoJob, VideoJobConfig
+        from video_ai.models import VideoJob, VideoJobConfig
 
         jobs = [
             VideoJob(
@@ -196,7 +197,7 @@ class TestVideoListEndpoint:
     @pytest.mark.asyncio
     async def test_list_videos_with_pagination(self, test_client, mock_job_store):
         """Test listing videos with pagination."""
-        from video_generator.models import VideoJob, VideoJobConfig
+        from video_ai.models import VideoJob, VideoJobConfig
 
         jobs = [
             VideoJob(
@@ -217,7 +218,7 @@ class TestVideoListEndpoint:
     @pytest.mark.asyncio
     async def test_list_videos_filter_by_status(self, test_client, mock_job_store):
         """Test filtering videos by status."""
-        from video_generator.models import VideoJob, VideoJobConfig, VideoJobStatus
+        from video_ai.models import VideoJob, VideoJobConfig, VideoJobStatus
 
         job1 = VideoJob(
             id="vid_test_1",
@@ -255,7 +256,7 @@ class TestVideoCancelEndpoint:
     @pytest.mark.asyncio
     async def test_cancel_job_success(self, test_client, mock_job_store):
         """Test cancelling a pending job."""
-        from video_generator.models import VideoJob, VideoJobConfig
+        from video_ai.models import VideoJob, VideoJobConfig
 
         job = VideoJob(
             id="vid_test_123",
@@ -274,7 +275,7 @@ class TestVideoCancelEndpoint:
     @pytest.mark.asyncio
     async def test_cancel_completed_job_fails(self, test_client, mock_job_store):
         """Test that cancelling a completed job fails."""
-        from video_generator.models import VideoJob, VideoJobConfig, VideoJobStatus
+        from video_ai.models import VideoJob, VideoJobConfig, VideoJobStatus
 
         job = VideoJob(
             id="vid_test_123",
@@ -291,7 +292,7 @@ class TestVideoCancelEndpoint:
     @pytest.mark.asyncio
     async def test_cancel_already_cancelled_job_fails(self, test_client, mock_job_store):
         """Test that cancelling an already cancelled job fails."""
-        from video_generator.models import VideoJob, VideoJobConfig, VideoJobStatus
+        from video_ai.models import VideoJob, VideoJobConfig, VideoJobStatus
 
         job = VideoJob(
             id="vid_test_123",
@@ -322,7 +323,7 @@ class TestVideoDetailsEndpoint:
     @pytest.mark.asyncio
     async def test_get_details_success(self, test_client, mock_job_store):
         """Test getting full job details."""
-        from video_generator.models import VideoJob, VideoJobConfig
+        from video_ai.models import VideoJob, VideoJobConfig
 
         job = VideoJob(
             id="vid_test_123",

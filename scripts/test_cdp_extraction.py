@@ -16,7 +16,7 @@ from playwright.async_api import async_playwright
 # Add src to path
 sys.path.insert(0, "src")
 
-from video_generator.services.cdp_service import CDPService
+from video_ai.services.cdp_service import CDPService
 
 
 async def test_cdp_extraction(url: str = "https://example.com"):

@@ -1,56 +1,46 @@
+# Video AI Service Dockerfile
+# Lightweight Python image for AI-only service (no Playwright/FFmpeg)
+
 FROM python:3.11-slim
 
-# Install system dependencies for FFmpeg and Playwright
-RUN apt-get update && apt-get install -y \
-    # FFmpeg for video processing
-    ffmpeg \
-    # Playwright dependencies
-    libnss3 \
-    libatk-bridge2.0-0 \
-    libdrm2 \
-    libxkbcommon0 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxfixes3 \
-    libxrandr2 \
-    libgbm1 \
-    libasound2 \
-    libpango-1.0-0 \
-    libcairo2 \
-    libcups2 \
-    libgtk-3-0 \
-    # Clean up
-    && rm -rf /var/lib/apt/lists/*
+# Set environment variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Install uv
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
-
-# Set working directory
 WORKDIR /app
 
-# Copy dependency files first (better caching)
-COPY pyproject.toml uv.lock* ./
+# Install uv for fast dependency management
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
 
-# Install dependencies
-RUN uv sync --frozen --no-dev
+# Copy dependency files
+COPY pyproject.toml ./
 
-# Install Playwright browsers
-RUN uv run playwright install chromium
+# Install dependencies (no frozen lock for fresh install)
+RUN uv sync --no-dev
 
 # Copy source code
-COPY src/ ./src/
+COPY src ./src
 
-# Set environment variables
-ENV HOST=0.0.0.0
-ENV PORT=8002
-ENV PYTHONUNBUFFERED=1
+# Create non-root user
+RUN groupadd -r neatix && useradd -r -g neatix neatix
+RUN chown -R neatix:neatix /app
+
+# Set environment
+ENV VIDEO_AI_HOST=0.0.0.0 \
+    VIDEO_AI_PORT=8002 \
+    VIDEO_AI_NODE_ENV=production
 
 # Expose port
 EXPOSE 8002
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8002/health || exit 1
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8002/health')"
 
-# Run the service
-CMD ["uv", "run", "video-generator"]
+# Run as non-root user
+USER neatix
+
+# Start server
+CMD ["uv", "run", "video-ai"]

@@ -1,8 +1,9 @@
 """Unit tests for job store."""
 
 import os
+from unittest.mock import AsyncMock, patch
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 
 # Set environment variables before importing settings
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
@@ -11,8 +12,8 @@ os.environ.setdefault("GCS_BUCKET_NAME", "test-bucket")
 os.environ.setdefault("NODE_ENV", "test")
 os.environ["DEBUG"] = "false"
 
-from video_generator.models import VideoJob, VideoJobConfig, VideoJobStatus
-from video_generator.storage.job_store import (
+from video_ai.models import VideoJob, VideoJobConfig, VideoJobStatus
+from video_ai.storage.job_store import (
     InMemoryJobStore,
     RedisJobStore,
     get_job_store,
@@ -146,7 +147,7 @@ class TestRedisJobStore:
     @pytest.mark.asyncio
     async def test_save(self, mock_redis, sample_job):
         """Test saving a job to Redis."""
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0", ttl_seconds=3600)
             store._redis = mock_redis
             store._connected = True
@@ -163,7 +164,7 @@ class TestRedisJobStore:
         """Test getting a job from Redis."""
         mock_redis.get.return_value = sample_job.model_dump_json()
 
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0")
             store._redis = mock_redis
             store._connected = True
@@ -179,7 +180,7 @@ class TestRedisJobStore:
         """Test getting a nonexistent job."""
         mock_redis.get.return_value = None
 
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0")
             store._redis = mock_redis
             store._connected = True
@@ -192,7 +193,7 @@ class TestRedisJobStore:
         """Test deleting a job from Redis."""
         mock_redis.delete.return_value = 1  # 1 key deleted
 
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0")
             store._redis = mock_redis
             store._connected = True
@@ -207,7 +208,7 @@ class TestRedisJobStore:
         """Test checking if a job exists in Redis."""
         mock_redis.exists.return_value = 1
 
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0")
             store._redis = mock_redis
             store._connected = True
@@ -222,7 +223,7 @@ class TestRedisJobStore:
         """Test extending TTL for a job."""
         mock_redis.expire.return_value = True
 
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0", ttl_seconds=3600)
             store._redis = mock_redis
             store._connected = True
@@ -237,7 +238,7 @@ class TestRedisJobStore:
         """Test getting TTL for a job."""
         mock_redis.ttl.return_value = 1800
 
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0")
             store._redis = mock_redis
             store._connected = True
@@ -258,7 +259,7 @@ class TestRedisJobStore:
             sample_job.model_dump_json(),
         ]
 
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0")
             store._redis = mock_redis
             store._connected = True
@@ -270,7 +271,7 @@ class TestRedisJobStore:
     @pytest.mark.asyncio
     async def test_close(self, mock_redis):
         """Test closing Redis connection."""
-        with patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+        with patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             store = RedisJobStore("redis://localhost:6379/0")
             store._redis = mock_redis
             store._connected = True
@@ -288,7 +289,7 @@ class TestGetJobStore:
     async def test_returns_in_memory_when_no_redis_url(self):
         """Test fallback to in-memory store when Redis URL not configured."""
         # Reset global state
-        import video_generator.storage.job_store as job_store_module
+        import video_ai.storage.job_store as job_store_module
         job_store_module._job_store = None
 
         with patch.object(job_store_module, "get_settings") as mock_settings:
@@ -304,14 +305,14 @@ class TestGetJobStore:
     @pytest.mark.asyncio
     async def test_returns_redis_when_url_configured(self):
         """Test Redis store when URL is configured."""
-        import video_generator.storage.job_store as job_store_module
+        import video_ai.storage.job_store as job_store_module
         job_store_module._job_store = None
 
         mock_redis = AsyncMock()
         mock_redis.ping = AsyncMock()
 
         with patch.object(job_store_module, "get_settings") as mock_settings, \
-             patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+             patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             mock_settings.return_value.redis_url = "redis://localhost:6379/0"
             mock_settings.return_value.redis_job_ttl = 3600
 
@@ -325,7 +326,7 @@ class TestGetJobStore:
     @pytest.mark.asyncio
     async def test_fallback_to_memory_on_redis_error(self):
         """Test fallback to in-memory when Redis connection fails."""
-        import video_generator.storage.job_store as job_store_module
+        import video_ai.storage.job_store as job_store_module
         job_store_module._job_store = None
 
         # Create a RedisJobStore that will fail on connection
@@ -333,7 +334,7 @@ class TestGetJobStore:
         mock_redis.ping = AsyncMock(side_effect=Exception("Connection refused"))
 
         with patch.object(job_store_module, "get_settings") as mock_settings, \
-             patch("video_generator.storage.job_store.redis.from_url", return_value=mock_redis):
+             patch("video_ai.storage.job_store.redis.from_url", return_value=mock_redis):
             mock_settings.return_value.redis_url = "redis://localhost:6379/0"
             mock_settings.return_value.redis_job_ttl = 3600
 
@@ -350,7 +351,7 @@ class TestGetJobStore:
     @pytest.mark.asyncio
     async def test_returns_same_instance(self):
         """Test that get_job_store returns the same instance."""
-        import video_generator.storage.job_store as job_store_module
+        import video_ai.storage.job_store as job_store_module
         job_store_module._job_store = None
 
         with patch.object(job_store_module, "get_settings") as mock_settings:
@@ -371,7 +372,7 @@ class TestShutdownJobStore:
     @pytest.mark.asyncio
     async def test_shutdown_clears_global(self):
         """Test that shutdown clears the global instance."""
-        import video_generator.storage.job_store as job_store_module
+        import video_ai.storage.job_store as job_store_module
         job_store_module._job_store = InMemoryJobStore()
 
         await shutdown_job_store()
@@ -381,7 +382,7 @@ class TestShutdownJobStore:
     @pytest.mark.asyncio
     async def test_shutdown_when_none(self):
         """Test shutdown when no store is initialized."""
-        import video_generator.storage.job_store as job_store_module
+        import video_ai.storage.job_store as job_store_module
         job_store_module._job_store = None
 
         # Should not raise
