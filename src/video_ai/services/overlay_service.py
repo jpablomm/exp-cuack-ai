@@ -23,7 +23,7 @@ from video_ai.models.overlay import (
     ShotOverlays,
     VideoOverlays,
 )
-from video_ai.models.shot import CapturedFrame, Shot
+from video_ai.models.shot import CapturedFrame, Shot, ShotType
 from video_ai.services.browser_service import get_browser_service
 
 logger = logging.getLogger(__name__)
@@ -464,9 +464,10 @@ class OverlayService:
             )
             frames.append(frame)
 
-        # Create intro shot
+        # Create intro shot as synthetic (sequence=0, won't be stored in DB)
         intro_shot = Shot(
             sequence=0,
+            shot_type=ShotType.TITLE_CARD,
             description="Introduction",
             url="",
             duration_ms=duration_frames * (1000 // settings.video_fps),
@@ -475,14 +476,15 @@ class OverlayService:
             capture_completed_at=datetime.utcnow(),
         )
 
-        # Increment sequence numbers of existing shots
-        for shot in shots:
-            shot.sequence += 1
+        # NOTE: Do NOT increment existing shot sequences!
+        # Content shots keep their original sequences (1-N) which match DB records.
+        # Synthetic shots (intro) use sequence=0 and are filtered out during
+        # narration and audio phases.
 
         # Prepend intro shot
         shots.insert(0, intro_shot)
 
-        logger.info(f"Added intro card with {len(frames)} frames")
+        logger.info(f"Added intro title card with {len(frames)} frames (synthetic, sequence=0)")
         return shots
 
     async def _apply_outro(
@@ -531,9 +533,10 @@ class OverlayService:
             )
             frames.append(frame)
 
-        # Create outro shot
+        # Create outro shot as synthetic (won't be stored in DB or get narration)
         outro_shot = Shot(
             sequence=next_sequence,
+            shot_type=ShotType.TITLE_CARD,
             description="Outro",
             url="",
             duration_ms=duration_frames * (1000 // settings.video_fps),
@@ -544,7 +547,7 @@ class OverlayService:
 
         shots.append(outro_shot)
 
-        logger.info(f"Added outro card with {len(frames)} frames")
+        logger.info(f"Added outro title card with {len(frames)} frames (synthetic)")
         return shots
 
     async def _apply_shot_overlays(

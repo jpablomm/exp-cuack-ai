@@ -36,9 +36,44 @@ class Settings(BaseSettings):
     gpt5_max_completion_tokens: int = Field(16000, description="Max completion tokens for GPT-5")
 
     # TTS Configuration
-    tts_provider: Literal["openai"] = Field("openai", description="TTS provider")
-    tts_voice_id: str = Field("alloy", description="Default TTS voice (alloy, echo, fable, onyx, nova, shimmer)")
-    tts_model: str = Field("tts-1", description="TTS model (tts-1 or tts-1-hd)")
+    tts_provider: Literal["openai", "elevenlabs"] = Field(
+        "openai", description="TTS provider (openai or elevenlabs)"
+    )
+    tts_voice_id: str = Field(
+        "alloy",
+        description="Default TTS voice (OpenAI: alloy/echo/fable/onyx/nova/shimmer, ElevenLabs: voice UUID)",
+    )
+    tts_model: str = Field(
+        "tts-1",
+        description="TTS model (OpenAI: tts-1/tts-1-hd, ElevenLabs: eleven_multilingual_v2/etc)",
+    )
+
+    # ElevenLabs-specific settings
+    elevenlabs_api_key: str | None = Field(
+        None, description="ElevenLabs API key (required if tts_provider=elevenlabs)"
+    )
+    elevenlabs_output_format: str = Field(
+        "mp3_44100_128",
+        description="ElevenLabs output format (mp3_44100_128, mp3_44100_192, pcm_16000, etc)",
+    )
+    elevenlabs_stability: float = Field(
+        0.5,
+        ge=0.0,
+        le=1.0,
+        description="ElevenLabs voice stability (0.0-1.0)",
+    )
+    elevenlabs_similarity_boost: float = Field(
+        0.75,
+        ge=0.0,
+        le=1.0,
+        description="ElevenLabs similarity boost (0.0-1.0)",
+    )
+    elevenlabs_style: float = Field(
+        0.0,
+        ge=0.0,
+        le=1.0,
+        description="ElevenLabs style exaggeration (0.0-1.0, only for some models)",
+    )
 
     # Google Cloud Storage Configuration (optional - if not set, uses local storage)
     gcs_project_id: str | None = Field(None, description="GCP project ID")

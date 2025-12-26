@@ -16,15 +16,13 @@ from video_ai.models.agent_results import NarrationScriptResult
 from video_ai.models.brand_colors import BrandColors
 from video_ai.models.narration import NarrationScript, NarrationSegment
 from video_ai.models.overlay import (
-    Overlay,
-    OverlayPosition,
     OverlayStyle,
-    OverlayType,
     VideoOverlays,
 )
 from video_ai.models.shot import Shot
 from video_ai.models.site_model import ShotPlan, SiteModel
 from video_ai.models.video_job import VideoJob, VideoJobStatus
+from video_ai.prompts import NARRATION_PROMPT
 from video_ai.utils.logfire_config import instrument_workflow
 from video_ai.utils.pydantic_agent import create_agent, run_with_retry
 
@@ -63,30 +61,6 @@ class VideoGenerationState(TypedDict):
     # Control flow
     error: str | None
     next: str
-
-
-# ==================== System Prompts ====================
-
-
-NARRATION_GENERATOR_PROMPT = """You are a professional voiceover scriptwriter for product demo videos.
-
-Given a shot plan, write natural, engaging narration for each shot.
-
-## CRITICAL: Duration Constraints
-- Each shot has a duration in seconds shown in parentheses
-- You MUST respect the max words limit for each shot
-- At 180 words/minute speaking rate: 1 second ≈ 3 words
-- Example: A 3.0s shot can have max ~9 words
-
-## Guidelines
-- Use active voice and present tense
-- Sound natural, not robotic
-- Explain what's happening and why it matters
-- Be concise - shorter is better
-- Avoid filler words
-
-The narration must fit within the shot's duration when spoken at normal pace.
-"""
 
 
 # ==================== Workflow Class ====================
@@ -481,12 +455,13 @@ class VideoGenerationWorkflow:
                 )
 
                 if logo_intro:
-                    # IMPORTANT: Do NOT modify existing shot sequences!
-                    # The backend already has VideoShot records with sequences 1-N.
-                    # Logo intro is a synthetic shot (sequence=0) that won't be stored in DB.
-                    logo_intro.sequence = 0  # Mark as synthetic
+                    # Logo intro is already created with shot_type=LOGO_INTRO (synthetic)
+                    # It will be filtered out during narration and audio phases
                     shots.insert(0, logo_intro)
-                    logger.info(f"Added logo animation intro (sequence=0, synthetic)")
+                    logger.info(
+                        f"Added logo animation intro (shot_type={logo_intro.shot_type.value}, "
+                        f"needs_narration={logo_intro.needs_narration})"
+                    )
 
             # === Step Labels (during demo) ===
             if settings.enable_step_labels:
@@ -589,14 +564,23 @@ class VideoGenerationWorkflow:
         try:
             agent = create_agent(
                 result_type=NarrationScriptResult,
-                system_prompt=NARRATION_GENERATOR_PROMPT,
+                system_prompt=NARRATION_PROMPT,
                 reasoning_effort="low",  # Narration is simpler
+            )
+
+            # Filter to only content shots (excludes logo intros, transitions, etc.)
+            content_shots = [s for s in state["shots"] if s.needs_narration]
+            synthetic_shots = [s for s in state["shots"] if s.is_synthetic]
+
+            logger.info(
+                f"📊 Narration: {len(content_shots)} content shots, "
+                f"{len(synthetic_shots)} synthetic shots (excluded from narration)"
             )
 
             # SYNC FIX: Calculate max words based on shot duration (3 words/second)
             shots_desc = "\n".join([
                 f"Shot {s.sequence}: {s.description} ({s.duration_ms / 1000:.1f}s, max ~{int(s.duration_ms / 1000 * 3)} words)"
-                for s in state["shots"]
+                for s in content_shots  # Only content shots in prompt
             ])
 
             prompt = f"""Write narration for this product demo video:
@@ -617,28 +601,24 @@ you MUST stay within the word limits to avoid audio overlapping into the next sh
                 voice_id=job.config.voice_id,
             )
 
-            # Align narration segments with shots by index (don't trust AI's shot_sequence)
-            all_shots = state["shots"]
-
-            # Filter out synthetic shots (sequence <= 0, e.g., logo intro)
-            # These don't have database records and don't need narration
-            shots = [s for s in all_shots if s.sequence > 0]
-            synthetic_shots = [s for s in all_shots if s.sequence <= 0]
+            # Align narration segments with content shots by index
+            # (don't trust AI's shot_sequence - use positional matching)
+            # content_shots already filtered above (excludes logo intros, transitions, etc.)
 
             # Debug: Log what the AI returned vs what we have
-            shot_sequences = [s.sequence for s in shots]
+            shot_sequences = [s.sequence for s in content_shots]
             ai_segment_sequences = [seg.shot_sequence for seg in result.segments]
             logger.info(
-                f"📊 Narration alignment debug:\n"
-                f"   All shots: {len(all_shots)}, Synthetic: {len(synthetic_shots)}, For narration: {len(shots)}\n"
+                f"📊 Narration alignment:\n"
+                f"   Content shots: {len(content_shots)}, AI segments: {len(result.segments)}\n"
                 f"   Shot sequences: {shot_sequences}\n"
-                f"   AI segments: {len(result.segments)} with shot_sequences {ai_segment_sequences}\n"
+                f"   AI segment sequences: {ai_segment_sequences}\n"
                 f"   intro_text: {result.intro_text[:50] if result.intro_text else None}..."
             )
 
             # Check if AI put first shot's narration in intro_text (common mistake)
-            if result.intro_text and len(result.segments) == len(shots) - 1:
-                logger.info(f"📊 AI put first shot narration in intro_text, prepending to segments")
+            if result.intro_text and len(result.segments) == len(content_shots) - 1:
+                logger.info("📊 AI put first shot narration in intro_text, prepending to segments")
                 # Insert intro_text as first segment
                 from video_ai.models.agent_results import NarrationSegmentResult
                 intro_segment = NarrationSegmentResult(
@@ -649,11 +629,14 @@ you MUST stay within the word limits to avoid audio overlapping into the next sh
                 result.segments.insert(0, intro_segment)
 
             for i, seg_result in enumerate(result.segments):
-                if i >= len(shots):
-                    logger.warning(f"More narration segments ({len(result.segments)}) than shots ({len(shots)})")
+                if i >= len(content_shots):
+                    logger.warning(
+                        f"More narration segments ({len(result.segments)}) than "
+                        f"content shots ({len(content_shots)}) - extra segments ignored"
+                    )
                     break
 
-                shot = shots[i]
+                shot = content_shots[i]
                 segment = NarrationSegment.from_text(
                     shot_sequence=shot.sequence,  # Use actual shot sequence
                     text=seg_result.text,
@@ -672,8 +655,8 @@ you MUST stay within the word limits to avoid audio overlapping into the next sh
                         status="NARRATING",
                     )
 
-            # Check for shots left without narration
-            shots_without_narration = [s.sequence for s in shots if not s.narration_text]
+            # Check for content shots left without narration
+            shots_without_narration = [s.sequence for s in content_shots if not s.narration_text]
             if shots_without_narration:
                 logger.warning(f"⚠️ Shots without narration: {shots_without_narration}")
 
@@ -710,21 +693,19 @@ you MUST stay within the word limits to avoid audio overlapping into the next sh
             tts = TTSService()
             script = state["narration_script"]
 
-            # Filter out synthetic shots (sequence <= 0, e.g., logo intro)
+            # Filter to content shots only (excludes logo intros, transitions, etc.)
             # These don't have database records and don't need audio sync
-            all_shots = state["shots"]
-            shots = [s for s in all_shots if s.sequence > 0]
+            content_shots = [s for s in state["shots"] if s.needs_narration]
+            synthetic_count = len(state["shots"]) - len(content_shots)
 
-            # Debug logging
-            synthetic_count = len(all_shots) - len(shots)
             logger.info(
-                f"📊 Audio sync debug: All shots={len(all_shots)}, "
-                f"Synthetic={synthetic_count}, For audio={len(shots)}"
+                f"📊 Audio sync: {len(content_shots)} content shots, "
+                f"{synthetic_count} synthetic shots (no audio needed)"
             )
 
             # SYNC FIX: Extract shot durations for audio-video synchronization
-            # Only use durations from real shots, not synthetic ones
-            shot_durations = [shot.duration_ms for shot in shots]
+            # Only use durations from content shots, not synthetic ones
+            shot_durations = [shot.duration_ms for shot in content_shots]
 
             audio_path = await tts.synthesize_script(
                 script,
@@ -735,13 +716,13 @@ you MUST stay within the word limits to avoid audio overlapping into the next sh
             state["audio_path"] = audio_path
             job.audio_path = audio_path
 
-            # Report per-shot audio to backend (align by index with real shots only)
+            # Report per-shot audio to backend (align by index with content shots only)
             if self.backend_client:
                 for i, segment in enumerate(script.segments):
-                    if i >= len(shots):
+                    if i >= len(content_shots):
                         break
                     if segment.audio_path:
-                        shot = shots[i]
+                        shot = content_shots[i]
                         # Get audio duration for this segment
                         audio_duration = await tts.get_audio_duration(segment.audio_path)
                         await self.backend_client.update_shot(

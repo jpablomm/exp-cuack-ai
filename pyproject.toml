@@ -11,6 +11,7 @@ dependencies = [
     # AI/LLM
     "openai>=1.54.0",
     "pydantic-ai>=0.0.15",
+    "elevenlabs>=1.50.0",
 
     # Core
     "pydantic>=2.9.2",

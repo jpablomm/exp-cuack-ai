@@ -23,6 +23,7 @@ from video_ai.models.site_model import (
     ShotPlan,
     SiteModel,
 )
+from video_ai.prompts import SHOT_PLANNER_PROMPT
 from video_ai.utils.pydantic_agent import create_agent, run_with_retry
 
 logger = logging.getLogger(__name__)
@@ -86,101 +87,6 @@ class ShotPlanOutput(BaseModel):
 
 
 # =============================================================================
-# System Prompt
-# =============================================================================
-
-
-SHOT_PLANNER_V2_PROMPT = """You are a professional video producer creating engaging product demo videos.
-
-## Your Task
-Create a shot-by-shot plan for a demo video using the provided site model.
-
-## Critical Rules
-
-1. **Use Element IDs**: Every action MUST reference an element by its exact ID from the site model.
-   - CORRECT: element_id="btn_create_project"
-   - WRONG: element_id="Create Project button" (this is a name, not an ID)
-
-2. **Interactive Shots**: Every shot needs at least 1 action. Static shots are boring.
-   - Good: scroll, hover, click, type
-   - Avoid: shots with no actions
-
-3. **Show Results**: After clicking, include a wait action to show the result.
-
-4. **Use Available Elements**: Only reference elements that exist in the site model.
-   - If an element doesn't exist, don't invent it.
-
-## Action Types
-
-- **click**: Click an element (requires element_id)
-- **type**: Type text into an input (requires element_id + value)
-- **hover**: Hover over an element (requires element_id)
-- **scroll**: Scroll the page (value: pixel amount like "300" or "down")
-- **wait**: Pause for effect (duration_ms determines length)
-- **navigate**: Go to a URL (value: the URL)
-
-## Shot Flow
-
-1. **Intro**: Overview the page (scroll to show content)
-2. **Demo**: Perform the main action the user wants to see
-3. **Result**: Show what happens after the action
-4. **Outro**: Final state or summary
-
-## Example Plan
-
-For goal "Show how to create a project":
-
-```json
-{
-  "shots": [
-    {
-      "sequence": 1,
-      "description": "Overview the dashboard",
-      "actions": [
-        {"type": "scroll", "value": "300", "duration_ms": 1000},
-        {"type": "scroll", "value": "-300", "duration_ms": 1000}
-      ],
-      "duration_ms": 3000
-    },
-    {
-      "sequence": 2,
-      "description": "Click the Create Project button",
-      "actions": [
-        {"type": "hover", "element_id": "btn_create_project_a1b2", "duration_ms": 500},
-        {"type": "click", "element_id": "btn_create_project_a1b2", "duration_ms": 500}
-      ],
-      "duration_ms": 2000,
-      "focus_element_id": "btn_create_project_a1b2"
-    },
-    {
-      "sequence": 3,
-      "description": "Fill in the project name",
-      "actions": [
-        {"type": "click", "element_id": "input_project_name_c3d4", "duration_ms": 300},
-        {"type": "type", "element_id": "input_project_name_c3d4", "value": "My New Project", "duration_ms": 1500}
-      ],
-      "duration_ms": 3000
-    },
-    {
-      "sequence": 4,
-      "description": "Submit the form",
-      "actions": [
-        {"type": "click", "element_id": "btn_submit_e5f6", "duration_ms": 500},
-        {"type": "wait", "duration_ms": 1500}
-      ],
-      "duration_ms": 3000,
-      "focus_element_id": "btn_submit_e5f6"
-    }
-  ],
-  "summary": "A demo showing how to create a new project in 4 steps"
-}
-```
-
-Remember: Use EXACT element IDs from the site model, not element names!
-"""
-
-
-# =============================================================================
 # Shot Planner
 # =============================================================================
 
@@ -207,7 +113,7 @@ class ShotPlanner:
         self,
         site_model: SiteModel,
         goal: str,
-        max_shots: int = 10,
+        max_shots: int = 5,
     ) -> ShotPlan:
         """Plan video shots using the site model.
 
@@ -240,7 +146,7 @@ Remember: Use EXACT element IDs (like "btn_create_project_a1b2"), NOT element na
         # Create planning agent
         agent = create_agent(
             result_type=ShotPlanOutput,
-            system_prompt=SHOT_PLANNER_V2_PROMPT,
+            system_prompt=SHOT_PLANNER_PROMPT,
             reasoning_effort=self.reasoning_effort,
         )
 
@@ -398,7 +304,7 @@ Remember: Use EXACT element IDs (like "btn_create_project_a1b2"), NOT element na
 async def plan_shots(
     site_model: SiteModel,
     goal: str,
-    max_shots: int = 10,
+    max_shots: int = 5,
     reasoning_effort: str = "medium",
 ) -> ShotPlan:
     """Plan video shots using a site model.

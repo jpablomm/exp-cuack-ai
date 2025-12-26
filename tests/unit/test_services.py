@@ -12,31 +12,46 @@ os.environ["DEBUG"] = "false"
 
 
 class TestTTSService:
-    """Tests for TTSService."""
+    """Tests for TTSService.
 
-    def test_init_default(self):
+    Note: Comprehensive provider tests are in test_tts_providers.py.
+    These tests verify basic TTSService functionality.
+    """
+
+    def test_init_default(self, tmp_path):
         """Test TTS service initialization with defaults."""
-        with patch("video_ai.services.tts_service.get_settings") as mock_settings:
-            mock_settings.return_value.tts_voice_id = "alloy"
-            mock_settings.return_value.tts_model = "tts-1"
-            mock_settings.return_value.openai_api_key = "test-key"
+        with patch("video_ai.services.tts_service.get_settings") as mock_settings, \
+             patch("video_ai.services.tts.factory.get_settings") as mock_factory_settings, \
+             patch("video_ai.services.tts.openai_provider.get_settings") as mock_openai_settings:
+
+            for mock in [mock_settings, mock_factory_settings, mock_openai_settings]:
+                mock.return_value.tts_provider = "openai"
+                mock.return_value.tts_voice_id = "alloy"
+                mock.return_value.tts_model = "tts-1"
+                mock.return_value.openai_api_key = "test-key"
 
             from video_ai.services.tts_service import TTSService
 
-            service = TTSService()
+            service = TTSService(output_dir=str(tmp_path))
             assert service.voice_id == "alloy"
             assert service.model == "tts-1"
+            assert service.provider_name == "openai"
 
-    def test_init_custom_voice(self):
+    def test_init_custom_voice(self, tmp_path):
         """Test TTS service with custom voice."""
-        with patch("video_ai.services.tts_service.get_settings") as mock_settings:
-            mock_settings.return_value.tts_voice_id = "alloy"
-            mock_settings.return_value.tts_model = "tts-1"
-            mock_settings.return_value.openai_api_key = "test-key"
+        with patch("video_ai.services.tts_service.get_settings") as mock_settings, \
+             patch("video_ai.services.tts.factory.get_settings") as mock_factory_settings, \
+             patch("video_ai.services.tts.openai_provider.get_settings") as mock_openai_settings:
+
+            for mock in [mock_settings, mock_factory_settings, mock_openai_settings]:
+                mock.return_value.tts_provider = "openai"
+                mock.return_value.tts_voice_id = "alloy"
+                mock.return_value.tts_model = "tts-1"
+                mock.return_value.openai_api_key = "test-key"
 
             from video_ai.services.tts_service import TTSService
 
-            service = TTSService(voice_id="nova")
+            service = TTSService(voice_id="nova", output_dir=str(tmp_path))
             assert service.voice_id == "nova"
 
 

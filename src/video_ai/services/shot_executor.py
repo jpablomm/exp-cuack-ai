@@ -116,10 +116,16 @@ class ShotExecutor:
         async with browser.new_page(cookies=cookies) as page:
             for planned_shot in shot_plan.shots:
                 try:
-                    # Navigate if URL changed
-                    if page.url != planned_shot.page_url:
-                        await browser.navigate(page, planned_shot.page_url)
-                        await browser.wait_for_stable(page)
+                    # Only navigate at start of shot if the FIRST action is an explicit navigate
+                    # This prevents resetting navigation state from previous shots
+                    # (e.g., if shot 2 clicked on "Cursos" and navigated to /cursos,
+                    # shot 3 should NOT navigate back to the homepage)
+                    first_action = planned_shot.actions[0] if planned_shot.actions else None
+                    if first_action and first_action.type == ActionType.NAVIGATE:
+                        target_url = first_action.value
+                        if target_url and not self._is_same_page(page.url, target_url):
+                            await browser.navigate(page, target_url)
+                            await browser.wait_for_stable(page)
 
                     # Execute and capture the shot
                     shot, positions, cursors = await self._execute_shot(
@@ -779,6 +785,25 @@ class ShotExecutor:
 
         return False
 
+    def _is_same_page(self, current_url: str, target_url: str) -> bool:
+        """Check if current URL is effectively the same as target URL.
+
+        Handles trailing slashes, query params, and fragments.
+        """
+        from urllib.parse import urlparse
+
+        current = urlparse(current_url)
+        target = urlparse(target_url)
+
+        # Compare netloc (domain) and path (ignoring trailing slashes)
+        current_path = current.path.rstrip("/") or "/"
+        target_path = target.path.rstrip("/") or "/"
+
+        return (
+            current.netloc == target.netloc
+            and current_path == target_path
+        )
+
     async def _execute_scroll(self, page: Page, action: PlannedAction) -> bool:
         """Execute scroll action."""
         scroll_value = action.value or "300"
@@ -796,8 +821,17 @@ class ShotExecutor:
         return True
 
     async def _execute_navigate(self, page: Page, action: PlannedAction) -> bool:
-        """Execute navigate action."""
+        """Execute navigate action.
+
+        Skips navigation if we're already on the target page to avoid
+        resetting state (e.g., after clicking a nav link in previous shot).
+        """
         if action.value:
+            # Skip if we're already on this page
+            if self._is_same_page(page.url, action.value):
+                logger.debug(f"Skipping redundant navigation to {action.value} (already on page)")
+                return True
+
             await page.goto(action.value, wait_until="domcontentloaded")
             await asyncio.sleep(action.duration_ms / 1000)
             return True

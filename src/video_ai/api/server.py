@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from video_ai.config import get_settings
 from video_ai.models import VideoJob, VideoJobConfig, VideoJobStatus
 from video_ai.models.video_job import OverlayConfig
+from video_ai.prompts import NARRATION_PROMPT
 from video_ai.storage import get_job_store, shutdown_job_store
 from video_ai.utils.logfire_config import configure_logfire
 
@@ -61,7 +62,7 @@ class VideoGenerateRequest(BaseModel):
     voice_id: str = Field(default="alloy", description="TTS voice ID")
     resolution: str = Field(default="1080p", description="Video resolution")
     cookies: list[dict] | None = Field(default=None, description="Cookies for authentication")
-    max_shots: int = Field(default=20, ge=1, le=50, description="Maximum number of shots")
+    max_shots: int = Field(default=5, ge=1, le=50, description="Maximum number of shots")
 
     # Overlay configuration
     overlays: OverlayOptions | None = Field(
@@ -698,7 +699,7 @@ class ProcessVideoRequest(BaseModel):
     url: str = Field(..., description="URL to record")
     goal: str = Field(..., description="User's goal for the video")
     voice_id: str = Field(default="alloy", description="TTS voice ID")
-    max_shots: int = Field(default=20, ge=1, le=50, description="Maximum shots")
+    max_shots: int = Field(default=5, ge=1, le=50, description="Maximum shots")
     cookies: list[dict] | None = Field(default=None, description="Auth cookies")
     callback_url: str | None = Field(default=None, description="URL to report progress")
     overlays: OverlayOptions | None = Field(default=None, description="Overlay config")
@@ -873,7 +874,7 @@ class PlanShotsRequest(BaseModel):
     job_id: str = Field(..., description="Job ID")
     site_model: SiteModelInput = Field(..., description="Site model from browser")
     goal: str = Field(..., description="User's goal")
-    max_shots: int = Field(default=20, ge=1, le=50, description="Max shots")
+    max_shots: int = Field(default=5, ge=1, le=50, description="Max shots")
 
 
 @app.post("/api/plan-shots")
@@ -1068,27 +1069,6 @@ class GenerateNarrationRequest(BaseModel):
     voice_style: str | None = None
 
 
-NARRATION_GENERATOR_PROMPT = """You are a professional voiceover scriptwriter for product demo videos.
-
-Given a shot plan, write natural, engaging narration for each shot.
-
-## CRITICAL: Duration Constraints
-- Each shot has a duration in seconds shown in parentheses
-- You MUST respect the max words limit for each shot
-- At 180 words/minute speaking rate: 1 second ≈ 3 words
-- Example: A 3.0s shot can have max ~9 words
-
-## Guidelines
-- Use active voice and present tense
-- Sound natural, not robotic
-- Explain what's happening and why it matters
-- Be concise - shorter is better
-- Avoid filler words
-
-The narration must fit within the shot's duration when spoken at normal pace.
-"""
-
-
 @app.post("/api/generate-narration")
 async def generate_narration(request: GenerateNarrationRequest):
     """Generate narration script from shots (called by backend)."""
@@ -1102,7 +1082,7 @@ async def generate_narration(request: GenerateNarrationRequest):
         # Create narration agent
         agent = create_agent(
             result_type=NarrationScriptResult,
-            system_prompt=NARRATION_GENERATOR_PROMPT,
+            system_prompt=NARRATION_PROMPT,
             reasoning_effort="low",
         )
 

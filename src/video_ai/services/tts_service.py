@@ -1,49 +1,68 @@
-"""Text-to-Speech service using OpenAI TTS API."""
+"""Text-to-Speech service using pluggable providers.
+
+Supports multiple TTS providers:
+- OpenAI (default): tts-1, tts-1-hd models with alloy/echo/fable/onyx/nova/shimmer voices
+- ElevenLabs: eleven_multilingual_v2 and other models with custom/cloned voices
+
+Provider selection is controlled by the VIDEO_TTS_PROVIDER environment variable.
+"""
 
 import asyncio
 import logging
 import tempfile
 from pathlib import Path
 
-from openai import AsyncOpenAI
-
 from video_ai.config import get_settings
 from video_ai.models.narration import NarrationScript, NarrationSegment
+from video_ai.services.tts.base import TTSProvider
+from video_ai.services.tts.factory import create_tts_provider
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
 class TTSService:
-    """Service for text-to-speech synthesis using OpenAI."""
+    """Service for text-to-speech synthesis using pluggable providers.
+
+    This service provides a unified interface for TTS synthesis regardless
+    of the underlying provider (OpenAI, ElevenLabs, etc.).
+    """
 
     def __init__(
         self,
         voice_id: str | None = None,
         model: str | None = None,
         output_dir: str | None = None,
+        provider: str | None = None,
     ):
         """Initialize TTS service.
 
         Args:
-            voice_id: Voice ID (alloy, echo, fable, onyx, nova, shimmer)
-            model: TTS model (tts-1 or tts-1-hd)
+            voice_id: Voice ID (provider-specific)
+            model: TTS model (provider-specific)
             output_dir: Directory for audio files
+            provider: TTS provider ("openai" or "elevenlabs"), defaults to settings
         """
-        self.voice_id = voice_id or settings.tts_voice_id
-        self.model = model or settings.tts_model
         # Use system temp dir directly (not mkdtemp) so audio endpoint can find files
         self.output_dir = Path(output_dir) if output_dir else Path(tempfile.gettempdir())
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        self._client: AsyncOpenAI | None = None
+        # Create the provider
+        self._provider: TTSProvider = create_tts_provider(
+            provider=provider,
+            voice_id=voice_id,
+            model=model,
+            output_dir=self.output_dir,
+        )
+
+        # Expose provider attributes for backward compatibility
+        self.voice_id = self._provider.voice_id
+        self.model = self._provider.model
 
     @property
-    def client(self) -> AsyncOpenAI:
-        """Get or create OpenAI client."""
-        if self._client is None:
-            self._client = AsyncOpenAI(api_key=settings.openai_api_key)
-        return self._client
+    def provider_name(self) -> str:
+        """Get the name of the current TTS provider."""
+        return self._provider.provider_name
 
     async def synthesize_text(
         self,
@@ -53,6 +72,8 @@ class TTSService:
     ) -> Path:
         """Synthesize text to speech.
 
+        Delegates to the configured provider.
+
         Args:
             text: Text to synthesize
             output_path: Path for output audio file
@@ -61,27 +82,11 @@ class TTSService:
         Returns:
             Path to generated audio file
         """
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        voice = voice_id or self.voice_id
-
-        logger.debug(f"Synthesizing text ({len(text)} chars) with voice '{voice}'")
-
-        response = await self.client.audio.speech.create(
-            model=self.model,
-            voice=voice,
-            input=text,
-            response_format="mp3",
+        return await self._provider.synthesize_text(
+            text=text,
+            output_path=Path(output_path),
+            voice_id=voice_id,
         )
-
-        # Write response to file (OpenAI SDK now returns bytes directly)
-        with open(output_path, "wb") as f:
-            f.write(response.content)
-
-        logger.debug(f"Audio saved to: {output_path}")
-
-        return output_path
 
     async def synthesize_segment(
         self,

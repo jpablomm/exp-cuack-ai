@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
 
 from video_ai.config import get_settings
-from video_ai.models.shot import Shot, CapturedFrame
+from video_ai.models.shot import CapturedFrame, Shot, ShotType
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -100,6 +100,7 @@ class LogoAnimationService:
 
             shot = Shot(
                 sequence=0,
+                shot_type=ShotType.LOGO_INTRO,
                 description="Logo Intro",
                 url="",
                 duration_ms=duration_ms,

@@ -31,7 +31,7 @@ class TestVideoJobConfig:
         assert config.voice_id == "alloy"  # default
         assert config.resolution == "1080p"  # default
         assert config.cookies is None
-        assert config.max_shots == 20  # default
+        assert config.max_shots == 5  # default
 
     def test_create_with_all_fields(self):
         """Test creating config with all fields."""

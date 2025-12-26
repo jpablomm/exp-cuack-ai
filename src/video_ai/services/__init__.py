@@ -20,6 +20,7 @@ from video_ai.services.overlay_service import (
     OverlayService,
     get_overlay_service,
 )
+from video_ai.services.tts import TTSProvider, create_tts_provider
 from video_ai.services.tts_service import TTSService
 from video_ai.services.video_renderer import VideoRenderer
 
@@ -30,6 +31,8 @@ __all__ = [
     "shutdown_browser_service",
     "FrameCaptureService",
     "TTSService",
+    "TTSProvider",
+    "create_tts_provider",
     "VideoRenderer",
     "CinematographyService",
     "AccessibilityService",

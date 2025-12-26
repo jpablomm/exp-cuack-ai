@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **neatix-video** is an AI-powered demo video generation service. Users provide a URL and describe what they want to demonstrate, and the service automatically creates an MP4 video with AI-generated narration.
 
-**Tech Stack**: LangGraph (workflow orchestration) + PydanticAI (type-safe LLM) + Playwright (browser) + FFmpeg (video) + OpenAI TTS (voiceover)
+**Tech Stack**: LangGraph (workflow orchestration) + PydanticAI (type-safe LLM) + Playwright (browser) + FFmpeg (video) + OpenAI/ElevenLabs TTS (voiceover)
 
 This is a **standalone service** that runs independently from other neatix services (neatix-ai, neatix-backend, neatix-web). It shares no code with them but follows similar patterns.
 
@@ -94,7 +94,7 @@ apply_overlays (title cards, step labels, etc.)
 generate_narration (AI writes script - 1 LLM call)
         │
         ▼
-synthesize_audio (OpenAI TTS)
+synthesize_audio (OpenAI/ElevenLabs TTS)
         │
         ▼
 render_video (FFmpeg assembly)
@@ -351,8 +351,19 @@ VIDEO_DEBUG=true
 VIDEO_LOG_LEVEL=INFO
 VIDEO_NODE_ENV=development
 
-# TTS
-VIDEO_TTS_VOICE_ID=alloy              # alloy|echo|fable|onyx|nova|shimmer
+# TTS Provider Configuration
+VIDEO_TTS_PROVIDER=openai             # openai (default) or elevenlabs
+VIDEO_TTS_VOICE_ID=alloy              # OpenAI: alloy|echo|fable|onyx|nova|shimmer
+                                      # ElevenLabs: voice UUID from console
+VIDEO_TTS_MODEL=tts-1                 # OpenAI: tts-1|tts-1-hd
+                                      # ElevenLabs: eleven_multilingual_v2|eleven_turbo_v2
+
+# ElevenLabs (required if VIDEO_TTS_PROVIDER=elevenlabs)
+VIDEO_ELEVENLABS_API_KEY=...          # Get from: elevenlabs.io/app/settings/api-keys
+VIDEO_ELEVENLABS_OUTPUT_FORMAT=mp3_44100_128
+VIDEO_ELEVENLABS_STABILITY=0.5        # 0.0-1.0
+VIDEO_ELEVENLABS_SIMILARITY_BOOST=0.75
+VIDEO_ELEVENLABS_STYLE=0.0
 
 # Video
 VIDEO_VIDEO_RESOLUTION=1080p          # 720p|1080p
@@ -395,6 +406,7 @@ VIDEO_LOGFIRE_PROJECT=neatix-video
 ### Phase 4: Narration & TTS ✅
 - [x] Narration generation via AI (workflows/video_generation.py)
 - [x] OpenAI TTS integration (services/tts_service.py)
+- [x] ElevenLabs TTS integration (services/tts/ provider package)
 - [x] Audio segment synthesis
 - [x] Audio file concatenation with FFmpeg
 

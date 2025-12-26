@@ -61,7 +61,7 @@ class VideoJobConfig(BaseModel):
     cookies: list[dict[str, Any]] | None = Field(
         default=None, description="Cookies for authentication"
     )
-    max_shots: int = Field(default=20, description="Maximum number of shots")
+    max_shots: int = Field(default=5, description="Maximum number of shots")
     max_duration_seconds: int = Field(default=300, description="Maximum video duration (5 min)")
 
     # Overlay configuration

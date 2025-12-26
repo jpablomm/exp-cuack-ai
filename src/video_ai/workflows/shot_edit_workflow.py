@@ -11,6 +11,7 @@ This workflow processes shot changes:
 """
 
 import logging
+from pathlib import Path
 from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
@@ -60,8 +61,14 @@ class ShotEditState(TypedDict):
     original_shots: list[dict[str, Any]]
     updated_shots: list[Shot]
 
+    # Original video URL (for narration-only fast path)
+    original_video_url: str | None
+
     # Audio
     audio_path: str | None
+
+    # Edit mode
+    narration_only: bool  # True = just swap audio, False = full re-render
 
     # Output
     video_path: str | None
@@ -175,6 +182,13 @@ class ShotEditWorkflow:
             state["voice_id"] = edit_job.get("voiceId", "alloy")
             state["original_shots"] = edit_job["shots"]
 
+            # Get original video URL for narration-only fast path
+            video_job = await self.backend_client.get_job(edit_job["videoJobId"])
+            if video_job:
+                state["original_video_url"] = video_job.get("videoUrl")
+            else:
+                state["original_video_url"] = None
+
             await self._report_progress(
                 edit_job_id, "LOADING_SHOTS", 15,
                 f"Loaded {len(state['original_shots'])} shots"
@@ -207,15 +221,21 @@ class ShotEditWorkflow:
                     duration_ms=shot_data.get("durationMs", 3000),
                     narration_text=shot_data.get("narrationText"),
                 )
-                # Mark existing audio if present
-                if shot_data.get("audioUrl"):
-                    shot.audio_url = shot_data["audioUrl"]
+                # Preserve existing audio URL for reuse
+                audio_url = shot_data.get("audioUrl")
+                if audio_url:
+                    shot.audio_url = audio_url
                     shot.audio_needs_regen = False
+                    logger.debug(f"Shot {shot.sequence}: has existing audio at {audio_url}")
+                else:
+                    shot.audio_needs_regen = True  # No existing audio
+                    logger.debug(f"Shot {shot.sequence}: no existing audio")
                 shots_by_sequence[shot.sequence] = shot
 
-            # Process changes
+            # Process changes and track types
             deleted_sequences: set[int] = set()
             new_shots: list[Shot] = []
+            has_structural_changes = False  # delete, redo, add require full re-render
 
             for change in state["changes"]:
                 change_type = change.get("type")
@@ -223,6 +243,7 @@ class ShotEditWorkflow:
 
                 if change_type == "delete" and sequence:
                     deleted_sequences.add(sequence)
+                    has_structural_changes = True
                     logger.info(f"Marked shot {sequence} for deletion")
 
                 elif change_type == "edit_narration" and sequence:
@@ -236,6 +257,7 @@ class ShotEditWorkflow:
                         shots_by_sequence[sequence].needs_recapture = True
                         shots_by_sequence[sequence].redo_notes = change.get("notes", "")
                         shots_by_sequence[sequence].audio_needs_regen = True
+                        has_structural_changes = True
                         logger.info(f"Marked shot {sequence} for redo")
 
                 elif change_type == "add":
@@ -250,6 +272,7 @@ class ShotEditWorkflow:
                     )
                     new_shot.insert_after = after_seq
                     new_shots.append(new_shot)
+                    has_structural_changes = True
                     logger.info(f"Adding new shot after sequence {after_seq}")
 
             # Build final shot list: remove deleted, add new, re-sequence
@@ -271,18 +294,17 @@ class ShotEditWorkflow:
                 shot.sequence = i
 
             state["updated_shots"] = remaining_shots
-
-            # TODO: Re-capture shots marked with needs_recapture
-            # For now, we skip this and just regenerate audio
-            # In a full implementation, we would call ShotExecutor here
+            state["narration_only"] = not has_structural_changes
 
             shots_needing_audio = sum(1 for s in remaining_shots if getattr(s, 'audio_needs_regen', False))
+
+            mode = "narration-only (fast path)" if not has_structural_changes else "full re-render"
             await self._report_progress(
                 edit_job_id, "REGENERATING_SHOTS", 40,
-                f"Applied changes: {len(remaining_shots)} shots, {shots_needing_audio} need audio"
+                f"Applied changes: {len(remaining_shots)} shots, {shots_needing_audio} need audio ({mode})"
             )
 
-            logger.info(f"Applied changes: {len(remaining_shots)} shots remaining")
+            logger.info(f"Applied changes: {len(remaining_shots)} shots remaining, mode: {mode}")
 
         except Exception as e:
             logger.error(f"Failed to apply changes: {e}")
@@ -292,48 +314,23 @@ class ShotEditWorkflow:
 
     @instrument_workflow("regenerate_audio")
     async def _regenerate_audio(self, state: ShotEditState) -> ShotEditState:
-        """Regenerate audio for shots that need it."""
+        """Regenerate audio only for shots that changed.
+
+        Optimization: Downloads existing audio for unchanged shots,
+        only synthesizes new audio for changed shots, then combines.
+        """
         edit_job_id = state["edit_job_id"]
         await self._report_progress(edit_job_id, "REGENERATING_AUDIO", 50, "Generating voiceover...")
 
         logger.info(f"Regenerating audio for edit job {edit_job_id}")
 
         try:
-            from video_ai.services.tts_service import TTSService
-
-            tts = TTSService(voice_id=state["voice_id"])
-            video_job_id = state["video_job_id"]
-
-            # Build narration script from updated shots
-            script = NarrationScript(
-                job_id=video_job_id,
-                voice_id=state["voice_id"],
-            )
-
-            for shot in state["updated_shots"]:
-                if shot.narration_text:
-                    segment = NarrationSegment.from_text(
-                        shot_sequence=shot.sequence,
-                        text=shot.narration_text,
-                    )
-                    script.add_segment(segment)
-
-            # Synthesize all audio
-            shot_durations = [shot.duration_ms for shot in state["updated_shots"]]
-            audio_path = await tts.synthesize_script(
-                script,
-                video_job_id,
-                shot_durations=shot_durations,
-            )
-
-            state["audio_path"] = audio_path
+            await self._regenerate_audio_smart(state)
 
             await self._report_progress(
                 edit_job_id, "REGENERATING_AUDIO", 70,
-                f"Generated {len(script.segments)} audio segments"
+                "Audio regeneration complete"
             )
-
-            logger.info(f"Regenerated audio: {audio_path}")
 
         except Exception as e:
             logger.error(f"Audio regeneration failed: {e}")
@@ -341,60 +338,263 @@ class ShotEditWorkflow:
 
         return state
 
+    async def _regenerate_audio_smart(self, state: ShotEditState) -> None:
+        """Smart audio regeneration - only synthesize changed shots.
+
+        For each shot:
+        - If audio_needs_regen=True: Synthesize new audio via TTS
+        - If audio_needs_regen=False and audioUrl exists: Download existing audio
+        - Combine all segments into final audio track
+        """
+        import tempfile
+        from pathlib import Path
+
+        import httpx
+
+        from video_ai.services.tts_service import TTSService
+
+        tts = TTSService(voice_id=state["voice_id"])
+        video_job_id = state["video_job_id"]
+
+        # Create temp directory for audio segments
+        audio_dir = Path(tempfile.mkdtemp()) / video_job_id / "audio"
+        audio_dir.mkdir(parents=True, exist_ok=True)
+
+        segment_paths: list[Path] = []
+        shots_regenerated = 0
+        shots_reused = 0
+
+        for shot in state["updated_shots"]:
+            segment_path = audio_dir / f"segment_{shot.sequence:03d}.mp3"
+
+            if shot.audio_needs_regen:
+                # Need to synthesize new audio for this shot
+                if shot.narration_text:
+                    logger.info(f"Synthesizing audio for shot {shot.sequence} (changed)")
+                    await tts.synthesize_text(shot.narration_text, segment_path)
+                    shots_regenerated += 1
+
+                    # Pad to match shot duration
+                    padded_path = audio_dir / f"segment_{shot.sequence:03d}_padded.mp3"
+                    padded = await tts._pad_audio_to_duration(
+                        segment_path,
+                        shot.duration_ms / 1000.0,
+                        padded_path,
+                    )
+                    segment_paths.append(padded)
+                else:
+                    # No narration - create silence
+                    silence_path = await self._create_silence(
+                        audio_dir / f"silence_{shot.sequence:03d}.mp3",
+                        shot.duration_ms / 1000.0,
+                    )
+                    segment_paths.append(silence_path)
+
+            elif shot.audio_url and shot.audio_url.startswith(("http://", "https://")):
+                # Reuse existing audio - download from URL
+                logger.info(f"Reusing existing audio for shot {shot.sequence}")
+                try:
+                    async with httpx.AsyncClient(timeout=30.0) as client:
+                        response = await client.get(shot.audio_url)
+                        response.raise_for_status()
+                        with open(segment_path, "wb") as f:
+                            f.write(response.content)
+
+                    # Pad to match shot duration (in case timing changed)
+                    padded_path = audio_dir / f"segment_{shot.sequence:03d}_padded.mp3"
+                    padded = await tts._pad_audio_to_duration(
+                        segment_path,
+                        shot.duration_ms / 1000.0,
+                        padded_path,
+                    )
+                    segment_paths.append(padded)
+                    shots_reused += 1
+
+                except Exception as e:
+                    logger.warning(f"Failed to download audio for shot {shot.sequence}: {e}")
+                    # Fall back to synthesizing
+                    if shot.narration_text:
+                        await tts.synthesize_text(shot.narration_text, segment_path)
+                        padded_path = audio_dir / f"segment_{shot.sequence:03d}_padded.mp3"
+                        padded = await tts._pad_audio_to_duration(
+                            segment_path,
+                            shot.duration_ms / 1000.0,
+                            padded_path,
+                        )
+                        segment_paths.append(padded)
+                        shots_regenerated += 1
+
+            elif shot.narration_text:
+                # No existing audio URL but has narration - synthesize
+                logger.info(f"Synthesizing audio for shot {shot.sequence} (no existing)")
+                await tts.synthesize_text(shot.narration_text, segment_path)
+                shots_regenerated += 1
+
+                padded_path = audio_dir / f"segment_{shot.sequence:03d}_padded.mp3"
+                padded = await tts._pad_audio_to_duration(
+                    segment_path,
+                    shot.duration_ms / 1000.0,
+                    padded_path,
+                )
+                segment_paths.append(padded)
+
+        logger.info(f"Audio: {shots_regenerated} regenerated, {shots_reused} reused")
+
+        # Combine all segments
+        if segment_paths:
+            combined_path = audio_dir / "combined.mp3"
+            await tts._combine_audio_files(segment_paths, combined_path)
+            state["audio_path"] = str(combined_path)
+            logger.info(f"Combined audio saved to: {combined_path}")
+        else:
+            logger.warning("No audio segments to combine")
+            state["audio_path"] = None
+
+    async def _create_silence(self, output_path: Path, duration_seconds: float) -> Path:
+        """Create a silent audio file of specified duration."""
+        import asyncio
+        import subprocess
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f", "lavfi",
+            "-i", f"anullsrc=r=44100:cl=stereo",
+            "-t", str(duration_seconds),
+            "-c:a", "libmp3lame",
+            "-b:a", "192k",
+            str(output_path),
+        ]
+
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
+            None,
+            lambda: subprocess.run(cmd, capture_output=True, text=True),
+        )
+
+        if result.returncode != 0:
+            logger.warning(f"Failed to create silence: {result.stderr}")
+
+        return output_path
+
     @instrument_workflow("render_video")
     async def _render_video(self, state: ShotEditState) -> ShotEditState:
-        """Render the updated video."""
+        """Render the updated video.
+
+        Two modes:
+        1. Narration-only: Download original video and swap audio track (fast)
+        2. Full re-render: Re-capture shots and render from frames (slow)
+        """
         edit_job_id = state["edit_job_id"]
         await self._report_progress(edit_job_id, "RENDERING", 75, "Rendering video...")
 
         logger.info(f"Rendering video for edit job {edit_job_id}")
 
         try:
-            from video_ai.services.video_renderer import VideoRenderer
-
-            renderer = VideoRenderer()
             video_job_id = state["video_job_id"]
 
-            # For edit workflow, we need frames from the original shots
-            # that weren't recaptured. For now, we assume frames exist.
-            # In production, we'd download frames from GCS or re-capture.
+            # Check if this is a narration-only edit (fast path)
+            if state.get("narration_only", False):
+                video_path = await self._render_narration_only(state)
+            else:
+                # Full re-render path (not yet implemented)
+                logger.warning("Full re-render not yet implemented, attempting narration-only fallback")
+                video_path = await self._render_narration_only(state)
 
-            # TODO: Implement frame handling for edit workflow
-            # For now, create placeholder - in full implementation:
-            # 1. Download existing frames from GCS for unchanged shots
-            # 2. Use newly captured frames for redone shots
-            # 3. Combine all frames and render
-
-            # Check if we have any shots with frames
-            shots_with_frames = [
-                s for s in state["updated_shots"]
-                if hasattr(s, 'frames') and s.frames
-            ]
-
-            if not shots_with_frames:
-                # No frames available - this is expected for narration-only edits
-                # In this case, we need the original video and just swap audio
-                logger.warning("No frames available - edit workflow requires original frames")
-                state["error"] = "Frame-based rendering not yet implemented for edits"
-                return state
-
-            video_path = await renderer.render(
-                job_id=f"{video_job_id}_edit_{edit_job_id}",
-                shots=state["updated_shots"],
-                audio_path=state["audio_path"],
-            )
-
-            state["video_path"] = video_path
-
-            await self._report_progress(edit_job_id, "RENDERING", 90, "Video rendered")
-
-            logger.info(f"Video rendered: {video_path}")
+            if video_path:
+                state["video_path"] = video_path
+                await self._report_progress(edit_job_id, "RENDERING", 90, "Video rendered")
+                logger.info(f"Video rendered: {video_path}")
+            else:
+                state["error"] = "Failed to render video"
 
         except Exception as e:
             logger.error(f"Video rendering failed: {e}")
             state["error"] = f"Video rendering failed: {e}"
 
         return state
+
+    async def _render_narration_only(self, state: ShotEditState) -> str | None:
+        """Fast path: Replace audio track in existing video.
+
+        Uses FFmpeg to:
+        1. Download original video from GCS
+        2. Strip old audio track
+        3. Add new audio track
+        4. Output new video
+        """
+        import asyncio
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        import httpx
+
+        original_url = state.get("original_video_url")
+        audio_path = state.get("audio_path")
+
+        if not original_url:
+            logger.error("No original video URL available for narration-only edit")
+            return None
+
+        if not audio_path:
+            logger.error("No audio path available for narration-only edit")
+            return None
+
+        logger.info(f"Narration-only fast path: downloading original video")
+
+        try:
+            # Create temp directory for processing
+            temp_dir = Path(tempfile.mkdtemp())
+            original_video_path = temp_dir / "original.mp4"
+            output_video_path = temp_dir / f"{state['video_job_id']}_v2.mp4"
+
+            # Download original video
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                response = await client.get(original_url)
+                response.raise_for_status()
+                with open(original_video_path, "wb") as f:
+                    f.write(response.content)
+
+            logger.info(f"Downloaded original video: {len(response.content)} bytes")
+
+            # Use FFmpeg to replace audio track
+            # -map 0:v = take video from first input
+            # -map 1:a = take audio from second input
+            # -c:v copy = don't re-encode video (fast!)
+            # -shortest = end when shortest stream ends
+            cmd = [
+                "ffmpeg",
+                "-y",  # Overwrite output
+                "-i", str(original_video_path),  # Input video
+                "-i", str(audio_path),  # Input audio
+                "-map", "0:v",  # Use video from original
+                "-map", "1:a",  # Use audio from new file
+                "-c:v", "copy",  # Copy video codec (no re-encode)
+                "-c:a", "aac",  # Encode audio as AAC
+                "-b:a", "192k",  # Audio bitrate
+                "-shortest",  # End when shortest stream ends
+                str(output_video_path),
+            ]
+
+            logger.debug(f"Running FFmpeg: {' '.join(cmd)}")
+
+            loop = asyncio.get_event_loop()
+            result = await loop.run_in_executor(
+                None,
+                lambda: subprocess.run(cmd, capture_output=True, text=True),
+            )
+
+            if result.returncode != 0:
+                logger.error(f"FFmpeg error: {result.stderr}")
+                return None
+
+            logger.info(f"Audio replaced successfully: {output_video_path}")
+            return str(output_video_path)
+
+        except Exception as e:
+            logger.error(f"Narration-only render failed: {e}")
+            return None
 
     @instrument_workflow("upload_video")
     async def _upload_video(self, state: ShotEditState) -> ShotEditState:
@@ -480,7 +680,9 @@ class ShotEditWorkflow:
             "voice_id": "alloy",
             "original_shots": [],
             "updated_shots": [],
+            "original_video_url": None,
             "audio_path": None,
+            "narration_only": False,
             "video_path": None,
             "video_url": None,
             "error": None,

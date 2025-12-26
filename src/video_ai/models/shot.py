@@ -18,6 +18,20 @@ class ShotActionType(str, Enum):
     NAVIGATE = "navigate"
 
 
+class ShotType(str, Enum):
+    """Type of shot for filtering content vs decoration shots.
+
+    Content shots contain actual demo content and need narration.
+    Decoration shots (intros, outros, transitions) are visual-only.
+    """
+
+    CONTENT = "content"           # Demo content - needs narration
+    LOGO_INTRO = "logo_intro"     # Animated logo at video start
+    LOGO_OUTRO = "logo_outro"     # Animated logo at video end
+    TRANSITION = "transition"     # Between-shot transitions
+    TITLE_CARD = "title_card"     # Static title/chapter slides
+
+
 class ActionResult(BaseModel):
     """Result of executing an action."""
 
@@ -86,6 +100,10 @@ class Shot(BaseModel):
     """A single shot in the video - represents a continuous recording segment."""
 
     sequence: int = Field(..., description="Shot sequence number (1-indexed)")
+    shot_type: ShotType = Field(
+        default=ShotType.CONTENT,
+        description="Type of shot (content needs narration, decoration shots don't)"
+    )
     description: str = Field(..., description="AI-generated description of what happens")
     url: str = Field(..., description="URL being captured")
 
@@ -182,6 +200,25 @@ class Shot(BaseModel):
         """Check if all actions failed (should hide step label)."""
         total_actions = len([a for a in self.actions if a.type != ShotActionType.WAIT])
         return total_actions > 0 and self.actions_executed == 0
+
+    @property
+    def needs_narration(self) -> bool:
+        """Check if this shot needs narration.
+
+        Only content shots get narration. Decoration shots (logo intros,
+        transitions, title cards) are visual-only.
+        """
+        return self.shot_type == ShotType.CONTENT
+
+    @property
+    def is_synthetic(self) -> bool:
+        """Check if this is a synthetic (decoration) shot.
+
+        Synthetic shots are not stored in the database and don't have
+        corresponding backend records. They're created during the overlay
+        phase for visual effects.
+        """
+        return self.shot_type != ShotType.CONTENT
 
     def add_cursor_position(
         self,
